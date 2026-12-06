@@ -710,6 +710,82 @@ async def api_repair_apply(track_id: str, body: dict):
     print(f"[Repair] {track_id}: declick x{len(times)} at {[round(x, 2) for x in times]} -> v{ver}")
     return {"ok": True, "url": t["url"], "version": ver, "fixed": len(times)}
 
+@app.get("/api/tracks/{track_id}/ab")
+async def api_ab_list(track_id: str):
+    """Repaint A/B bench: list pending repainted-chunk candidates of a track."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    cands = []
+    for c in tracks:
+        o = c.get("origin") or {}
+        if o.get("parent") == track_id and not o.get("accepted") and not o.get("rejected"):
+            cands.append({
+                "id": c.get("id", ""),
+                "title": c.get("title", ""),
+                "chunk": o.get("chunk"),
+                "url": o.get("url", ""),
+                "parent_chunk_url": o.get("parent_chunk_url", ""),
+                "seed": c.get("seed", ""),
+                "duration": c.get("duration"),
+                "at": o.get("at", ""),
+            })
+    return {"id": track_id, "candidates": cands}
+
+@app.post("/api/tracks/{track_id}/ab")
+async def api_ab_decide(track_id: str, body: dict):
+    """Accept a repainted chunk into the parent track (with backup + re-glue) or reject it."""
+    child_id = str(body.get("track_b", ""))
+    decision = str(body.get("decision", ""))
+    tracks = load_tracks()
+    parent = next((x for x in tracks if x["id"] == track_id), None)
+    if not parent:
+        return {"ok": False, "error": "track not found"}
+    child = next((x for x in tracks if x["id"] == child_id and (x.get("origin") or {}).get("parent") == track_id), None)
+    if not child:
+        return {"ok": False, "error": "A/B candidate not found"}
+    o = child.setdefault("origin", {})
+    if decision == "reject":
+        o["rejected"] = True
+        o["decided_at"] = time.strftime("%H:%M")
+        save_tracks(tracks)
+        print(f"[A/B] {track_id}: rejected repaint of chunk {o.get('chunk')} ({child_id})")
+        return {"ok": True, "decision": "reject", "chunk": o.get("chunk")}
+    if decision != "accept":
+        return {"ok": False, "error": "decision must be accept or reject"}
+    try:
+        n = int(o.get("chunk", 0))
+    except Exception:
+        return {"ok": False, "error": "bad chunk number"}
+    cfile = os.path.basename(str(o.get("url", "")))
+    pentry = next((c for c in (parent.get("chunks") or []) if str(c.get("chunk", "")).lstrip("-").isdigit() and int(c["chunk"]) == n), None)
+    pfile = os.path.basename(str(pentry.get("url", ""))) if pentry else ""
+    if not cfile or not pfile or not os.path.exists(os.path.join(OUTPUT_DIR, cfile)) \
+            or not os.path.exists(os.path.join(OUTPUT_DIR, pfile)):
+        return {"ok": False, "error": "файлы кусков не найдены"}
+    ppath = os.path.join(OUTPUT_DIR, pfile)
+    backup = f"{os.path.splitext(ppath)[0]}-ab-bak.wav"
+    if not os.path.exists(backup):
+        shutil.copy2(ppath, backup)
+    shutil.copy2(os.path.join(OUTPUT_DIR, cfile), ppath)
+    print(f"[A/B] {track_id}: chunk {n} <- {cfile} (backup: {os.path.basename(backup)})")
+    res = await api_rebuild({"track_id": track_id})
+    if not res.get("ok"):
+        return res
+    tracks = load_tracks()
+    child = next((x for x in tracks if x["id"] == child_id), None)
+    parent = next((x for x in tracks if x["id"] == track_id), None)
+    if child is not None:
+        child.setdefault("origin", {})["accepted"] = True
+        child["origin"]["decided_at"] = time.strftime("%H:%M")
+    if parent is not None:
+        rep = parent.setdefault("ab", [])
+        rep.append({"chunk": n, "child": child_id, "version": res.get("version"),
+                    "backup": os.path.basename(backup), "at": time.strftime("%H:%M")})
+    save_tracks(tracks)
+    return {"ok": True, "decision": "accept", "chunk": n, "url": res.get("url"), "version": res.get("version")}
+
 def _spectrum_bands(fpath, bands=48):
     out = [0.0] * bands
     try:
@@ -1967,6 +2043,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
             cfname = f"{tid}-chunk{chunk_no}.wav"
             with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
                 sf.write(f, new_chunk, sr_ref, format="WAV", subtype="FLOAT")
+            parent_chunk_url = next((c.get("url", "") for c in (t.get("chunks") or []) if c.get("chunk") == chunk_no), "")
             chunk_files = list()
             for c in (t.get("chunks") or []):
                 if c.get("chunk") == chunk_no:
@@ -1999,6 +2076,15 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
                 "seed": seed if seed and seed > 0 else t.get("seed", ""),
                 "qc": qc_new,
                 "chunks": chunk_files,
+                "origin": {
+                    "parent": track_id,
+                    "chunk": chunk_no,
+                    "url": f"/output/{cfname}",
+                    "parent_chunk_url": parent_chunk_url,
+                    "accepted": False,
+                    "rejected": False,
+                    "at": time.strftime("%H:%M"),
+                },
             })
             save_tracks(tracks)
             print(f"[Repaint] done: chunk {chunk_no} of {track_id} -> {tid}")

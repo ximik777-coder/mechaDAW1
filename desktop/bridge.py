@@ -86,6 +86,13 @@ class StudioClient:
     def repair_apply(self, track_id, times):
         return self._req("POST", f"/api/tracks/{track_id}/repair", {"times": list(times)})
 
+    def ab_list(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/ab")
+
+    def ab_decide(self, track_id, track_b, decision):
+        return self._req("POST", f"/api/tracks/{track_id}/ab",
+                         {"track_b": track_b, "decision": decision})
+
     def repaint(self, track_id, chunk, seed=""):
         return self._req("POST", "/api/repaint",
                          {"track_id": track_id, "chunk": chunk, "seed": seed})

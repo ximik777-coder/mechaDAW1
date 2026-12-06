@@ -378,6 +378,115 @@ class ScoreDialog(QDialog):
         self.accept()
 
 
+class ABDialog(QDialog):
+    """Repaint A/B bench: compare old chunk vs repainted, accept or reject."""
+
+    def __init__(self, app, track):
+        super().__init__(app)
+        self.app = app
+        self.track = track
+        self.cands = []
+        self.setWindowTitle("🔁 A/B верстак — " + track.get("title", ""))
+        self.resize(620, 420)
+        lay = QVBoxLayout(self)
+        self.info = QLabel("Ищу кандидатов после repaint…")
+        self.info.setObjectName("muted")
+        lay.addWidget(self.info)
+        self.listw = QListWidget()
+        lay.addWidget(self.listw, 1)
+        prow = QHBoxLayout()
+        self.old_btn = QPushButton("▷ Старый кусок")
+        self.old_btn.setObjectName("ghost")
+        self.new_btn = QPushButton("▷ Новый кусок")
+        self.new_btn.setObjectName("ghost")
+        self.old_btn.clicked.connect(self.play_old)
+        self.new_btn.clicked.connect(self.play_new)
+        prow.addWidget(self.old_btn)
+        prow.addWidget(self.new_btn)
+        lay.addLayout(prow)
+        self.hint = QLabel("«Принять» заменяет кусок в треке и пересобирает финал; старый кусок сохраняется в -ab-bak.wav.")
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+        lay.addWidget(self.hint)
+        row = QHBoxLayout()
+        self.acc_btn = QPushButton("✅ Принять в трек")
+        self.acc_btn.setObjectName("primary")
+        self.acc_btn.clicked.connect(self.accept_cand)
+        self.rej_btn = QPushButton("✖ Отклонить")
+        self.rej_btn.clicked.connect(self.reject_cand)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        row.addWidget(self.acc_btn)
+        row.addWidget(self.rej_btn)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._load()
+
+    def _sel(self):
+        it = self.listw.currentItem()
+        return it.data(Qt.UserRole) if it else None
+
+    def _load(self):
+        self.listw.clear()
+        try:
+            d = self.app.client.ab_list(self.track["id"])
+            self.cands = d.get("candidates") or []
+        except Exception as e:
+            self.info.setText(f"Ошибка: {e}")
+            return
+        for c in self.cands:
+            it = QListWidgetItem(f"кусок {c.get('chunk')} — {c.get('title', '')} ({c.get('duration', '?')}s, seed {c.get('seed') or '—'}, {c.get('at', '')})")
+            it.setData(Qt.UserRole, c)
+            it.setForeground(QColor("#f97316"))
+            self.listw.addItem(it)
+        n = len(self.cands)
+        self.info.setText(f"Кандидатов ждут решения: {n}" if n else
+                          "Новых repaint-кандидатов нет. Двойной клик в QC = repaint.")
+        self.acc_btn.setEnabled(bool(n))
+        self.rej_btn.setEnabled(bool(n))
+
+    def play_old(self):
+        c = self._sel()
+        if c and c.get("parent_chunk_url"):
+            self.app.play_url(c["parent_chunk_url"])
+
+    def play_new(self):
+        c = self._sel()
+        if c and c.get("url"):
+            self.app.play_url(c["url"])
+
+    def accept_cand(self):
+        c = self._sel()
+        if not c:
+            return
+        try:
+            d = self.app.client.ab_decide(self.track["id"], c["id"], "accept")
+        except Exception as e:
+            QMessageBox.warning(self, "A/B", str(e))
+            return
+        if d.get("ok"):
+            self.app.msg("A/B верстак", f"Кусок {c.get('chunk')} принят в трек — финал пересобран (v{d.get('version')}).")
+            self.app.refresh()
+            self._load()
+        else:
+            QMessageBox.warning(self, "A/B", d.get("error", "ошибка"))
+
+    def reject_cand(self):
+        c = self._sel()
+        if not c:
+            return
+        try:
+            d = self.app.client.ab_decide(self.track["id"], c["id"], "reject")
+        except Exception as e:
+            QMessageBox.warning(self, "A/B", str(e))
+            return
+        if d.get("ok"):
+            self.app.refresh()
+            self._load()
+        else:
+            QMessageBox.warning(self, "A/B", d.get("error", "ошибка"))
+
+
 class EffectsPanel(QWidget):
     """Spectrum snapshot + fade-in/fade-out, applied via Constructor rebuild."""
 
@@ -563,6 +672,9 @@ class MainWindow(QMainWindow):
         self.repair_btn = QPushButton("🩺 Диагностика аудио")
         self.repair_btn.setObjectName("ghost")
         self.repair_btn.clicked.connect(self.open_repair)
+        self.ab_btn = QPushButton("🔁 A/B верстак")
+        self.ab_btn.setObjectName("ghost")
+        self.ab_btn.clicked.connect(self.open_ab)
         self.score_btn = QPushButton("🎼 Партитура (править ноты)")
         self.score_btn.setObjectName("ghost")
         self.score_btn.clicked.connect(self.open_score)
@@ -573,6 +685,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(QLabel("QC кусков (двойной клик = repaint)"))
         rlay.addWidget(self.i_qc)
         rlay.addWidget(self.repair_btn)
+        rlay.addWidget(self.ab_btn)
         rlay.addWidget(self.score_btn)
         rlay.addWidget(self.con, 1)
         rlay.addWidget(self.eff)
@@ -853,6 +966,13 @@ class MainWindow(QMainWindow):
             self.msg("Диагностика", "Сначала выбери трек в библиотеке.")
             return
         RepairDialog(self, t).exec()
+
+    def open_ab(self):
+        t = self._track()
+        if not t:
+            self.msg("A/B верстак", "Сначала выбери трек в библиотеке.")
+            return
+        ABDialog(self, t).exec()
 
     def open_score(self):
         t = self._track()
