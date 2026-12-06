@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bridge import StudioClient, StudioError  # noqa: E402
-
+from widgets import GpuDashboard, MixerPanel, TimelineWidget  # noqa: E402
+from planner import parse_bpm  # noqa: E402
 from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QFont  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -298,6 +299,10 @@ class MainWindow(QMainWindow):
         self.eng_btn.setToolTip("Перезапуск yue-server: лечит «движок выдохся» и зависшую привязку (1-3 мин)")
         self.eng_btn.clicked.connect(self.restart_engine)
         srow.addWidget(self.eng_btn)
+        self.gpu_btn = QPushButton("📊 GPU")
+        self.gpu_btn.setToolTip("Gold Compute Dashboard: GPU/VRAM/Temp/Power + процессы")
+        self.gpu_btn.clicked.connect(self.open_gpu)
+        srow.addWidget(self.gpu_btn)
         self.hw = QLabel("")
         self.hw.setObjectName("muted")
         srow.addWidget(self.hw)
@@ -364,12 +369,25 @@ class MainWindow(QMainWindow):
         split.addWidget(right)
         split.setSizes([380, 480, 380])
 
+        # --- DAW area: timeline + mixer ---
+        daw = QHBoxLayout()
+        self.timeline_w = TimelineWidget(self)
+        self.mixer = MixerPanel(self)
+        self.mixer.setFixedWidth(300)
+        daw.addWidget(self.timeline_w, 1)
+        daw.addWidget(self.mixer)
+        root.addLayout(daw)
+        self.timeline_w.on_play_chunk = self.play_url
+        self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
+
         # --- player bar ---
         prow = QHBoxLayout()
         self.pp = QPushButton("▶")
         self.pp.setFixedWidth(44)
         self.pp.clicked.connect(self.toggle_play)
         self.p_title = QLabel("Нет трека")
+        self.bar_lab = QLabel("")
+        self.bar_lab.setObjectName("muted")
         self.seek = QSlider(Qt.Horizontal)
         self.seek.setRange(0, 100)
         if HAVE_PLAYER:
@@ -385,8 +403,12 @@ class MainWindow(QMainWindow):
             self.p_title.setText("Плеер недоступен (нет QtMultimedia)")
         prow.addWidget(self.pp)
         prow.addWidget(self.p_title, 1)
+        prow.addWidget(self.bar_lab)
         prow.addWidget(self.seek, 3)
         root.addLayout(prow)
+
+        self.tl_bpm = 120
+        self.gpu_win = None
 
         self.refresh()
         self.t_refresh = QTimer(self)
@@ -490,6 +512,42 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Движок", "Движок перезапущен и здоров. 🟢")
         self.refresh()
 
+    # ---------- daw ----------
+    def msg(self, title, text):
+        QMessageBox.information(self, title, text)
+
+    def confirm(self, title, text):
+        return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
+
+    def open_gpu(self):
+        if self.gpu_win is None:
+            self.gpu_win = GpuDashboard(self)
+            self.gpu_win.show()
+        else:
+            self.gpu_win.show()
+            self.gpu_win.raise_()
+            self.gpu_win.activateWindow()
+
+    def apply_gains(self, gains):
+        t = self._track()
+        if not t:
+            self.msg("Микшер", "Сначала выбери трек в библиотеке.")
+            return
+        if not any(abs(v - 1.0) > 1e-6 for v in gains.values()):
+            self.msg("Микшер", "Все фейдеры на 1.0 — менять нечего.")
+            return
+        self.mixer.apply_btn.setEnabled(False)
+        QApplication.processEvents()
+        try:
+            r = self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop), gains)
+        except Exception as e:
+            self.mixer.apply_btn.setEnabled(True)
+            QMessageBox.warning(self, "Микшер", str(e))
+            return
+        self.mixer.apply_btn.setEnabled(True)
+        self.msg("Микшер", f"Готово: версия v{r.get('version')} собрана с фейдерами ({r.get('duration')}s).")
+        self.refresh()
+
     def on_select(self):
         items = self.tracks_list.selectedItems()
         if not items:
@@ -512,6 +570,15 @@ class MainWindow(QMainWindow):
                               f", {q.get('dur', 0):.0f}s{extra}")
         self.con.load(t)
         self.p_title.setText(t["title"])
+        self.timeline_w.set_data(None)
+        self.mixer.load([])
+        try:
+            tl = self.client.timeline(tid)
+            self.tl_bpm = float(tl.get("bpm") or 120)
+            self.timeline_w.set_data(tl)
+            self.mixer.load(tl.get("chunks") or [])
+        except Exception:
+            self.tl_bpm = float(parse_bpm(t.get("style", "")) or 120)
         self.play_url(t.get("url", ""))
 
     def _track(self):
@@ -595,6 +662,13 @@ class MainWindow(QMainWindow):
             self.seek.blockSignals(True)
             self.seek.setValue(int(ms * 100 / self.player.duration()))
             self.seek.blockSignals(False)
+        pos_s = ms / 1000.0
+        self.timeline_w.set_position(pos_s)
+        try:
+            bar = pos_s / (4.0 * 60.0 / max(30.0, self.tl_bpm))
+            self.bar_lab.setText(f"Такт {int(bar) + 1}.{int((bar % 1) * 4) + 1}")
+        except Exception:
+            pass
 
     def _dur(self, _ms):
         pass

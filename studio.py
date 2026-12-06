@@ -568,6 +568,48 @@ async def toggle_like(track_id: str):
     save_tracks(tracks)
     return {"ok": True}
 
+def _waveform_peaks(fpath, buckets=240):
+    """Downsampled abs-peak envelope (0..1) for the DAW timeline widget."""
+    try:
+        data, _sr = sf.read(fpath, dtype="float32", always_2d=True)
+        n = len(data)
+        if n == 0:
+            return [0.0] * buckets
+        mono = np.abs(data).max(axis=1)
+        idx = np.linspace(0, n, buckets + 1).astype(int)
+        peaks = [float(mono[idx[i]:max(idx[i + 1], idx[i] + 1)].max()) for i in range(buckets)]
+        m = max(peaks) or 1.0
+        return [round(p / m, 4) for p in peaks]
+    except Exception:
+        return []
+
+@app.get("/api/tracks/{track_id}/timeline")
+async def api_timeline(track_id: str):
+    """Chunks with waveform peaks + BPM for the DAW timeline."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    bpm = _parse_bpm(t.get("style", ""), t.get("abc", ""))
+    out, pos = list(), 0.0
+    for c in (t.get("chunks") or []):
+        if not str(c.get("chunk", "")).lstrip("-").isdigit():
+            continue
+        fname = os.path.basename(str(c.get("url", "")))
+        fpath = os.path.join(OUTPUT_DIR, fname)
+        if not fname or not os.path.exists(fpath):
+            continue
+        try:
+            dur = float(sf.info(fpath).duration)
+        except Exception:
+            continue
+        out.append({"chunk": int(c["chunk"]), "tag": c.get("tag", ""), "url": c.get("url", ""),
+                    "start": round(pos, 3), "dur": round(dur, 3),
+                    "peaks": await asyncio.to_thread(_waveform_peaks, fpath)})
+        pos += dur
+    return {"id": track_id, "bpm": bpm, "beats_per_bar": 4,
+            "duration": round(pos, 3), "chunks": out}
+
 @app.post("/api/rebuild")
 async def api_rebuild(body: dict):
     """Constructor: re-glue existing chunk WAVs in a new order / with drops.
@@ -581,6 +623,10 @@ async def api_rebuild(body: dict):
         drop = {int(x) for x in (body.get("drop") or [])}
     except Exception:
         drop = set()
+    try:
+        gains_raw = {int(k): max(0.0, min(2.0, float(v))) for k, v in (body.get("gains") or {}).items()}
+    except Exception:
+        gains_raw = {}
     tracks = load_tracks()
     t = next((x for x in tracks if x["id"] == track_id), None)
     if not t:
@@ -615,6 +661,9 @@ async def api_rebuild(body: dict):
     for n, data in loaded:
         if sr != sr_ref:
             data, sr = _fit_sample_rate(data, sr, sr_ref)
+        g = gains_raw.get(n, 1.0)
+        if g != 1.0:
+            data = data * np.float32(g)
         bufs.append(data.astype(np.float32))
     abc = t.get("abc", "")
     bpm = _parse_bpm(t.get("style", ""), abc)
@@ -636,9 +685,9 @@ async def api_rebuild(body: dict):
     t["filename"] = nname
     t["url"] = f"/output/{nname}"
     t["duration"] = dur
-    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "at": time.strftime("%H:%M")}
+    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "gains": {str(k): v for k, v in gains_raw.items() if v != 1.0}, "at": time.strftime("%H:%M")}
     save_tracks(tracks)
-    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, version=v{ver}, {dur}s")
+    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, version=v{ver}, {dur}s")
     return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
 
 @app.delete("/api/tracks/{track_id}")
@@ -1953,6 +2002,129 @@ def _nvidia_info():
             pass
     _NV_CACHE.update(t=now, gpu=gpu, vram=vram)
     return gpu, vram
+
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    lm = _launcher_mod()
+    if lm is not None:
+        try:
+            return bool(lm._alive(int(pid)))
+        except Exception:
+            pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x00100000, False, int(pid))
+            if not h:
+                return False
+            k.CloseHandle(h)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+def _pidfile_pid(name):
+    """Engine pid from launcher's pid file (logs/<name_with_underscores>.pid)."""
+    pf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                      name.lower().replace(" ", "_") + ".pid")
+    try:
+        with open(pf) as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
+
+def _gpu_stats():
+    """(gpu_dict | None, compute processes[]) - graceful without nvidia-smi."""
+    exe = shutil.which("nvidia-smi") or (r"C:\Windows\System32\nvidia-smi.exe" if os.name == "nt" else None)
+    gpu, procs = None, list()
+    if not exe:
+        return None, procs
+    try:
+        out = subprocess.run([exe, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=4).stdout
+        p = [x.strip() for x in out.strip().splitlines()[0].split(",")]
+        def f(v):
+            try:
+                return float(v)
+            except Exception:
+                return -1.0
+        gpu = {"util": f(p[0]), "used_mi": f(p[1]), "total_mi": f(p[2]),
+               "temp_c": f(p[3]), "power_w": f(p[4]), "power_limit_w": f(p[5])}
+    except Exception:
+        gpu = None
+    try:
+        out = subprocess.run([exe, "--query-compute-apps=pid,process_name,used_memory",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=4).stdout
+        for line in out.strip().splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 3 and parts[0].isdigit():
+                procs.append({"pid": int(parts[0]), "name": os.path.basename(parts[1]),
+                              "mem_mi": float(parts[2])})
+    except Exception:
+        pass
+    return gpu, procs
+
+@app.get("/api/engines")
+async def api_engines():
+    specs = (("YuE2 CUDA Engine", 8087, "/health"),
+             ("ACE-Step Engine", 8089, "/health"),
+             ("Studio", 8088, "/api/health"))
+    engines = list()
+    for name, port, path in specs:
+        healthy = False
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"http://127.0.0.1:{port}{path}",
+                                       timeout=aiohttp.ClientTimeout(total=2)) as resp:
+                    healthy = resp.status == 200
+        except Exception:
+            pass
+        pid = _pidfile_pid(name)
+        engines.append({"name": name, "port": port, "healthy": healthy,
+                        "pid": pid, "alive": _pid_alive(pid)})
+    gpu, procs = await asyncio.to_thread(_gpu_stats)
+    return {"engines": engines, "gpu": gpu, "gpu_procs": procs}
+
+@app.post("/api/engine/terminate")
+async def api_engine_terminate(body: dict):
+    """Kill a known engine process only (pid files + GPU compute apps)."""
+    try:
+        pid = int(body.get("pid") or 0)
+    except Exception:
+        pid = 0
+    if pid <= 0:
+        raise HTTPException(status_code=400, detail="pid required")
+    if pid == os.getpid():
+        raise HTTPException(status_code=400, detail="refusing to kill the studio itself")
+    known = set()
+    for name in ("YuE2 CUDA Engine", "ACE-Step Engine", "Studio"):
+        p = _pidfile_pid(name)
+        if p:
+            known.add(p)
+    try:
+        _gpu, procs = await asyncio.to_thread(_gpu_stats)
+        known.update(p["pid"] for p in procs)
+    except Exception:
+        pass
+    if pid not in known:
+        raise HTTPException(status_code=403, detail="pid is not a known engine process")
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           capture_output=True, timeout=10)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"kill failed: {e}")
+    return {"ok": True, "pid": pid}
 
 @app.get("/api/sysload")
 async def api_sysload():

@@ -45,6 +45,15 @@ class StudioClient:
     def sysload(self):
         return self._req("GET", "/api/sysload")
 
+    def engines(self):
+        return self._req("GET", "/api/engines")
+
+    def timeline(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/timeline")
+
+    def terminate(self, pid):
+        return self._req("POST", "/api/engine/terminate", {"pid": int(pid)})
+
     def tracks(self):
         d = self._req("GET", "/api/tracks")
         return d.get("tracks", []), d.get("active_jobs", [])
@@ -53,9 +62,11 @@ class StudioClient:
     def generate(self, payload):
         return self._req("POST", "/api/generate", payload)
 
-    def rebuild(self, track_id, order, drop):
-        return self._req("POST", "/api/rebuild",
-                         {"track_id": track_id, "order": order, "drop": list(drop)})
+    def rebuild(self, track_id, order, drop, gains=None):
+        body = {"track_id": track_id, "order": order, "drop": list(drop)}
+        if gains:
+            body["gains"] = {str(k): float(v) for k, v in gains.items() if float(v) != 1.0}
+        return self._req("POST", "/api/rebuild", body)
 
     def repaint(self, track_id, chunk, seed=""):
         return self._req("POST", "/api/repaint",
