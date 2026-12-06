@@ -1,8 +1,8 @@
-"""Dark pro-DAW theme (Stage 7 makeover).
+"""Warm Kenny Pro theme.
 
-One QSS string styled after the reference shots: near-black panels,
-orange primary accent, violet secondary, subtle borders, Spotify-like lists.
-Applied once from suno_app.main().
+Graphite + amber palette styled after the PRO STUDIO PACK mockups:
+graphite panels, amber primary accent, emerald OK states, coral danger.
+Applied once from suno_app.main() via apply_theme().
 
 Pure-python helpers live here too (no Qt imports) so tests run headless.
 """
@@ -10,128 +10,129 @@ Pure-python helpers live here too (no Qt imports) so tests run headless.
 import colorsys
 import hashlib
 
-ACCENT = "#f97316"
-VIOLET = "#8b5cf6"
-BG = "#0b0b0e"
-PANEL = "#121216"
-FIELD = "#17171c"
-LINE = "#26262c"
+BG = "#121417"
+BG_ALT = "#171A1F"
+PANEL = "#1D2127"
+FIELD = "#14171C"
+LINE = "#2A2F38"
+TEXT = "#DCE1E8"
+MUTED = "#848D9A"
+ACCENT = "#E06D2B"
+ORANGE_HI = "#F28444"
+EMERALD = "#34B37A"
+EMERALD_HI = "#4CC990"
+DANGER = "#D94854"
+VIOLET = "#8B78C6"
 
-CLIP_COLORS = ["#f97316", "#8b5cf6", "#22c55e", "#38bdf8", "#eab308", "#ec4899"]
+CLIP_COLORS = [EMERALD, "#5D9BD3", "#9B78C8", ACCENT, "#C6A15B", "#58A6A0"]
 
 SECTION_COLORS = [
-    ("chorus", "#ec4899"), ("припев", "#ec4899"), ("drop", "#ec4899"),
-    ("verse", "#f97316"), ("куплет", "#f97316"),
-    ("intro", "#38bdf8"), ("вступ", "#38bdf8"),
-    ("bridge", "#eab308"), ("бридж", "#eab308"),
-    ("outro", "#22c55e"), ("fade", "#22c55e"), ("конц", "#22c55e"),
+    ("chorus", "#9B78C8"), ("припев", "#9B78C8"), ("drop", ACCENT),
+    ("verse", EMERALD), ("куплет", EMERALD),
+    ("intro", "#5D9BD3"), ("вступ", "#5D9BD3"),
+    ("build", "#C6A15B"), ("bridge", "#C6A15B"), ("бридж", "#C6A15B"),
+    ("outro", EMERALD), ("fade", EMERALD), ("конц", EMERALD),
 ]
 
+
 def clip_color(tag, k=0):
-    """Stable color per section type (chorus/verse/...) or chunk index."""
-    t = str(tag or "").lower()
-    for key, col in SECTION_COLORS:
-        if key in t:
-            return col
-    return CLIP_COLORS[k % len(CLIP_COLORS)]
+    """Stable section palette; falls back to clip index."""
+    value = str(tag or "").lower()
+    for key, color in SECTION_COLORS:
+        if key in value:
+            return color
+    return CLIP_COLORS[int(k) % len(CLIP_COLORS)]
+
 
 def cover_pair(track_id):
-    """Two gradient colors derived from the track id (deterministic)."""
-    digest = hashlib.sha1(str(track_id).encode()).digest()
+    """Deterministic pair of muted cover-gradient colors."""
+    digest = hashlib.sha1(str(track_id).encode("utf-8")).digest()
     hue = digest[0] / 255.0
     hue2 = (hue + (40 + digest[1] % 60) / 360.0) % 1.0
-    cols = list()
-    for hh, light in zip((hue, hue2), (45, 28)):
-        r, g, b = colorsys.hls_to_rgb(hh, light / 100.0, 0.62)
-        cols.append("#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255)))
-    return cols
+    result = []
+    for h, light in zip((hue, hue2), (45, 28)):
+        r, g, b = colorsys.hls_to_rgb(h, light / 100.0, 0.62)
+        result.append("#{:02x}{:02x}{:02x}".format(
+            int(r * 255), int(g * 255), int(b * 255)))
+    return result
+
 
 QSS = f"""
-QMainWindow, QDialog, QWidget {{ background:{BG}; color:#fafafa; font-size:13px; }}
-QSplitter::handle {{ background:{BG}; width:3px; }}
-
+QMainWindow, QDialog, QWidget {{
+    background:{BG}; color:{TEXT}; font-size:12px;
+}}
+QSplitter::handle {{ background:{LINE}; width:2px; }}
 QGroupBox {{
-    border:1px solid {LINE}; border-radius:10px; margin-top:12px;
-    padding-top:8px; background:{PANEL};
+    border:1px solid {LINE}; border-radius:9px; margin-top:12px;
+    padding:9px 7px 7px; background:{PANEL};
 }}
-QGroupBox::title {{ subcontrol-origin:margin; left:12px; color:#a1a1aa; font-weight:600; }}
-
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {{
-    background:{FIELD}; border:1px solid {LINE}; border-radius:8px;
-    padding:5px 6px; selection-background-color:{ACCENT};
+QGroupBox::title {{ subcontrol-origin:margin; left:12px; color:{MUTED}; font-weight:600; }}
+QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {{
+    background:{FIELD}; border:1px solid {LINE}; border-radius:6px;
+    padding:6px; selection-background-color:{ACCENT}; color:{TEXT};
 }}
-QLineEdit:focus, QPlainTextEdit:focus {{ border-color:{ACCENT}; }}
-QComboBox::drop-down {{ border:none; width:22px; }}
+QLineEdit:focus, QPlainTextEdit:focus {{ border:1px solid {ORANGE_HI}; }}
+QComboBox::drop-down {{ border:0; width:22px; }}
 QComboBox QAbstractItemView {{
-    background:{FIELD}; border:1px solid {LINE}; selection-background-color:#3f2a12;
+    background:{FIELD}; border:1px solid {LINE}; selection-background-color:#49301f;
 }}
-
-QListWidget {{
-    background:{FIELD}; border:1px solid {LINE}; border-radius:10px; padding:4px;
+QListWidget, QTableWidget {{
+    background:{FIELD}; border:1px solid {LINE}; border-radius:7px;
+    gridline-color:{LINE}; alternate-background-color:{BG_ALT};
 }}
-QListWidget::item {{ padding:5px; border-radius:8px; }}
-QListWidget::item:selected {{ background:#31261a; color:#fff; }}
-QListWidget::item:hover {{ background:#1d1d23; }}
-
-QTableWidget {{
-    background:{FIELD}; border:1px solid {LINE}; border-radius:8px;
-    gridline-color:{LINE};
-}}
+QListWidget::item {{ padding:6px; border-radius:5px; }}
+QListWidget::item:selected {{ background:#34271f; color:{TEXT}; }}
+QListWidget::item:hover {{ background:#232830; }}
 QHeaderView::section {{
-    background:{PANEL}; color:#a1a1aa; border:none; border-bottom:1px solid {LINE};
-    padding:5px;
+    background:{PANEL}; color:{MUTED}; border:0; border-bottom:1px solid {LINE};
+    padding:7px; font-weight:600;
 }}
-
 QPushButton {{
-    background:#1f1f25; border:1px solid {LINE}; border-radius:8px;
-    padding:6px 12px; color:#e4e4e7;
+    background:#252A31; border:1px solid {LINE}; border-radius:6px;
+    padding:7px 11px; color:{TEXT};
 }}
-QPushButton:hover {{ border-color:{ACCENT}; color:#fff; }}
-QPushButton:pressed {{ background:#27272d; }}
-QPushButton:disabled {{ color:#52525b; border-color:{LINE}; }}
+QPushButton:hover {{ border-color:{ORANGE_HI}; }}
+QPushButton:pressed {{ background:#30353d; }}
+QPushButton:disabled {{ color:#555e69; border-color:{LINE}; }}
 QPushButton#primary {{
-    background:{ACCENT}; color:#fff; font-weight:800; border:none;
-    padding:12px; border-radius:10px;
+    background:{ACCENT}; color:#fff; font-weight:700; border:0; padding:9px 14px;
 }}
-QPushButton#primary:hover {{ background:#fb923c; }}
-QPushButton#drop {{ color:#ef4444; }}
-QPushButton#drop:hover {{ border-color:#ef4444; }}
+QPushButton#primary:hover {{ background:{ORANGE_HI}; }}
+QPushButton#danger {{ background:{DANGER}; color:#fff; border:0; font-weight:700; }}
+QPushButton#danger:hover {{ background:#E65B66; }}
+QPushButton#drop {{ color:{DANGER}; }}
+QPushButton#drop:hover {{ border-color:{DANGER}; }}
 QPushButton#ghost {{ background:transparent; border:1px solid {LINE}; }}
-
-QLabel#muted {{ color:#71717a; font-size:11px; }}
-QLabel#head {{ font-size:15px; font-weight:800; }}
-
-QCheckBox {{ spacing:7px; }}
+QLabel#muted {{ color:{MUTED}; font-size:10px; }}
+QLabel#head {{ color:{TEXT}; font-size:14px; font-weight:700; }}
+QCheckBox {{ spacing:7px; color:{TEXT}; }}
 QCheckBox::indicator {{
-    width:16px; height:16px; border-radius:4px;
-    border:1px solid {LINE}; background:{FIELD};
+    width:15px; height:15px; border-radius:4px; border:1px solid {LINE}; background:{FIELD};
 }}
 QCheckBox::indicator:checked {{ background:{ACCENT}; border-color:{ACCENT}; }}
-
-QSlider::groove:horizontal {{ height:6px; background:{LINE}; border-radius:3px; }}
+QSlider::groove:horizontal {{ height:5px; background:{LINE}; border-radius:2px; }}
 QSlider::handle:horizontal {{
-    width:14px; margin:-5px 0; border-radius:7px; background:{ACCENT};
+    width:13px; margin:-5px 0; border-radius:6px; background:{ORANGE_HI};
 }}
-QSlider::groove:vertical {{ width:6px; background:{LINE}; border-radius:3px; }}
-QSlider::handle:vertical {{
-    height:14px; margin:0 -5px; border-radius:7px; background:{ACCENT};
-}}
-
+QSlider::groove:vertical {{ width:5px; background:{LINE}; border-radius:2px; }}
+QSlider::handle:vertical {{ height:13px; margin:0 -5px; border-radius:6px; background:{ORANGE_HI}; }}
 QProgressBar {{
-    background:{FIELD}; border:1px solid {LINE}; border-radius:6px;
-    text-align:center; color:#a1a1aa;
+    background:{FIELD}; border:1px solid {LINE}; border-radius:5px;
+    text-align:center; color:{MUTED};
 }}
-QProgressBar::chunk {{ background:{ACCENT}; border-radius:5px; }}
-
-QScrollBar:vertical {{ background:transparent; width:10px; margin:2px; }}
-QScrollBar::handle:vertical {{ background:#2e2e35; border-radius:5px; min-height:30px; }}
-QScrollBar::handle:vertical:hover {{ background:#3f3f47; }}
+QProgressBar::chunk {{ background:{EMERALD}; border-radius:4px; }}
+QMenu {{ background:{PANEL}; color:{TEXT}; border:1px solid {LINE}; padding:4px; }}
+QMenu::item {{ padding:6px 24px 6px 18px; border-radius:4px; }}
+QMenu::item:selected {{ background:#3a2a20; color:{ORANGE_HI}; }}
+QToolTip {{ background:{FIELD}; color:{TEXT}; border:1px solid {LINE}; padding:5px; }}
+QScrollBar:vertical {{ background:transparent; width:9px; margin:2px; }}
+QScrollBar::handle:vertical {{ background:#3a414b; border-radius:4px; min-height:24px; }}
+QScrollBar::handle:vertical:hover {{ background:#515b68; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height:0; width:0; }}
-QScrollBar:horizontal {{ background:transparent; height:10px; margin:2px; }}
-QScrollBar::handle:horizontal {{ background:#2e2e35; border-radius:5px; min-width:30px; }}
-
-QToolTip {{
-    background:{FIELD}; color:#e4e4e7; border:1px solid {LINE};
-    border-radius:6px; padding:4px;
-}}
+QScrollBar:horizontal {{ background:transparent; height:9px; margin:2px; }}
+QScrollBar::handle:horizontal {{ background:#3a414b; border-radius:4px; min-width:24px; }}
 """
+
+
+def apply_theme(app):
+    app.setStyleSheet(QSS)
