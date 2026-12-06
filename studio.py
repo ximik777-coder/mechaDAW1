@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 import eq as _eq
 import profiles as _profiles
+import songproject as _songproj
 import repair as _repair
 import store as _store
 
@@ -2564,6 +2565,42 @@ async def api_vram():
         "profile": _PROFILE["name"],
         "oom_yue": _engine_log_oom("yue")[-3:],
     }
+
+@app.post("/api/tracks/{track_id}/project")
+async def api_project_build(track_id: str):
+    """Song Project: (re)build output/projects/<id>/ with score, lyrics, chunks, versions, reports."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    pdir = await asyncio.to_thread(_songproj.build, t, OUTPUT_DIR, _chunk_cap())
+    files = await asyncio.to_thread(_songproj.list_files, pdir)
+    print(f"[Project] built {track_id}: {len(files)} files in output/projects/{track_id}/")
+    return {"ok": True, "id": track_id, "path": pdir, "files": files}
+
+@app.get("/api/tracks/{track_id}/project")
+async def api_project_get(track_id: str):
+    pdir = _songproj.project_dir(track_id, OUTPUT_DIR)
+    if not os.path.isdir(pdir):
+        raise HTTPException(status_code=404, detail="project not built yet - use POST first")
+    files = await asyncio.to_thread(_songproj.list_files, pdir)
+    meta = {}
+    try:
+        with open(os.path.join(pdir, "project.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        pass
+    return {"ok": True, "id": track_id, "path": pdir, "files": files, "meta": meta}
+
+@app.get("/api/tracks/{track_id}/project/download")
+async def api_project_download(track_id: str):
+    pdir = _songproj.project_dir(track_id, OUTPUT_DIR)
+    if not os.path.isdir(pdir):
+        raise HTTPException(status_code=404, detail="project not built yet - use POST first")
+    data = await asyncio.to_thread(_songproj.zip_bytes, pdir)
+    from fastapi.responses import Response
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f"attachment; filename={track_id}-project.zip"})
 
 @app.get("/api/sysload")
 async def api_sysload():
