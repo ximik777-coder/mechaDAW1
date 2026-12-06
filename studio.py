@@ -19,6 +19,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
@@ -296,16 +297,6 @@ import soundfile as sf
 
 
 import re
-
-def smart_estimate_duration(lyrics: str, style: str, user_dur: float, floor: float = 60.0, cap: float = 300.0, base: float = 11.0) -> float:
-    if not lyrics or lyrics.strip() == "[Instrumental]":
-        return user_dur
-    vowels = len(re.findall(r"[аеёиоуыэюяaeiouy]", lyrics.lower()))
-    bpm_match = re.search(r"(\d{2,3})\s*bpm", style.lower())
-    bpm = int(bpm_match.group(1)) if bpm_match else 92
-    tempo_factor = min(1.35, max(0.8, 128.0 / max(65, min(160, bpm))))
-    est = (base + vowels * 0.5) * tempo_factor
-    return float(max(floor, min(est, cap)))
 
 def soft_limit(data, threshold=0.92, ceiling=0.99):
     out = data.copy()
@@ -974,7 +965,7 @@ def _split_long_sections(sections, style, max_lines=4):
     out = list()
     for tag, text in sections:
         lines = [l for l in text.splitlines() if l.strip()]
-        dur = smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0)
+        dur = section_duration(tag, text, _plan_bpm(style), floor=25.0, cap=90.0)
         if len(lines) <= max_lines or dur <= 30.0:
             out.append((tag, text))
             continue
@@ -1257,7 +1248,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
         seed = 0
     sections = _split_long_sections(_split_sections(lyrics), style)
     ext_codes = (body.get("source_tokens") or "").strip()
-    sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
+    user_abc_plan = (body.get("abc") or "").strip()
+    sec_durs = plan_durations(sections, style, abc=user_abc_plan)
+    plan_bpm = _plan_bpm(style, user_abc_plan)
+    print("[Planner] {:.0f} bpm, {} sections: {}".format(
+        plan_bpm, len(sections), ", ".join(f"{d:.1f}s" for d in sec_durs)))
     minus_name = None
     abc_score = ""
     job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков", "started": time.time()}
@@ -1789,7 +1784,8 @@ async def generate_song(request: Request):
             lyrics = lyrics + "\n[Fade Out]\n[End]"
     req_dur = float(body.get("duration", 240))
     if body.get("auto_duration", True) and not body.get("instrumental"):
-        req_dur = smart_estimate_duration(lyrics, style, req_dur)
+        req_dur = section_duration("", lyrics, _plan_bpm(style), first=True,
+                                   floor=60.0, cap=300.0, first_base=11.0, base=11.0)
 
     if body.get("super_mode"):
         local_id = uuid.uuid4().hex[:8]
