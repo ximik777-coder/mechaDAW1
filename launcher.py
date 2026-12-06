@@ -70,6 +70,7 @@ ACE_MODELS = [
 MINIMAX_DIR = os.path.join(BASE, "minimax")
 MINIMAX_EXE = os.path.join(MINIMAX_DIR, "audio-server.exe")
 MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-Music3-7B-Q8_0.gguf")
+YUE_MAX_SEQ = os.environ.get("YUE_MAX_SEQ", "12288")
 
 
 def spec_minimax():
@@ -87,7 +88,7 @@ def yue_cmd():
             "--vae", "models/YuE2-Vae-F32.gguf",
             "--tokenizer", "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
             "--transcriber", "models/SheetSage2-Q8_0.gguf",
-            "--max-seq", "12288",
+            "--max-seq", YUE_MAX_SEQ,
             "--port", "8087"]
 
 

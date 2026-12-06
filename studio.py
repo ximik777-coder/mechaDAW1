@@ -28,6 +28,8 @@ import profiles as _profiles
 import songproject as _songproj
 import repair as _repair
 import store as _store
+import engines as _engines
+from engines import parse_multipart, slim_wav as _slim_wav  # noqa: F401
 from audioops import (_binding_window, _chunk_is_dead, _detect_stutter, _fade_in_pos,
                      _fade_out_pos, _final_fade, _fit_sample_rate, _moving_average,
                      _parse_bpm, _rms_env, _sniff_audio, _snap_beat, _spectrum_bands,
@@ -109,13 +111,32 @@ def _launcher_mod():
     except Exception:
         return None
 
+MAX_SEQ_OVERRIDE = {"v": ""}
+_DEFAULT_MAX_SEQ = os.environ.get("YUE_MAX_SEQ", "12288")
+
+def _current_max_seq():
+    return MAX_SEQ_OVERRIDE["v"] or _DEFAULT_MAX_SEQ
+
+def _apply_max_seq(cmd):
+    """Inject the hot max-seq override into an engine command line (in place)."""
+    v = _current_max_seq()
+    if "--max-seq" in cmd:
+        i = cmd.index("--max-seq")
+        if i + 1 < len(cmd):
+            cmd[i + 1] = v
+        else:
+            cmd.append(v)
+    else:
+        cmd.extend(["--max-seq", v])
+    return cmd
+
 def _yue_launch_cmd():
     """(cmd, cwd) to spawn the yue engine, from launcher's spec or a fallback."""
     lm = _launcher_mod()
     if lm is not None:
         try:
             spc = lm.spec_yue()
-            return list(spc["cmd"]), spc.get("cwd", os.getcwd())
+            return _apply_max_seq(list(spc["cmd"])), spc.get("cwd", os.getcwd())
         except Exception:
             pass
     base = os.path.dirname(os.path.abspath(__file__))
@@ -127,7 +148,7 @@ def _yue_launch_cmd():
                    "--vae", "models/YuE2-Vae-F32.gguf",
                    "--tokenizer", "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
                    "--transcriber", "models/SheetSage2-Q8_0.gguf",
-                   "--max-seq", "12288",
+                   "--max-seq", _current_max_seq(),
                    "--port", str(YUE_PORT)]
             return cmd, base
     return None, None
@@ -364,33 +385,6 @@ import soundfile as sf
 
 
 import re
-
-def parse_multipart(raw_bytes, content_type):
-    msg_bytes = b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + raw_bytes
-    msg = email.message_from_bytes(msg_bytes)
-    results = list()
-    skipped = list()
-    meta = {}
-    for part in msg.walk():
-        if part.is_multipart():
-            continue
-        ctype = part.get_content_type()
-        payload = part.get_payload(decode=True)
-        if ctype == "application/json" and payload:
-            try:
-                meta = json.loads(payload.decode("utf-8"))
-            except Exception:
-                meta = {}
-        elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
-            if not _sniff_audio(payload):
-                skipped.append(f"ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
-                continue
-            ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
-            results.append({"meta": meta, "audio": payload, "ext": ext})
-            meta = {}
-    if skipped:
-        print(f"[Parse] skipped {len(skipped)} non-audio part(s): " + "; ".join(skipped[:5]))
-    return results
 
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
@@ -987,166 +981,34 @@ def _style_with_key(style, key):
         return style
     return f"{style.rstrip(' ,;')}, {name} key"
 
+async def _yue_oom_restart():
+    oom = _engine_log_oom("yue")
+    if oom:
+        print(f"[VRAM] OOM in engine log: {oom[-1]}")
+        print("[VRAM] restarting yue engine to release memory...")
+        try:
+            await engine_restart("OOM detected in engine log")
+        except Exception as e:
+            print(f"[VRAM] OOM restart failed ({e})")
+
 async def _yue_synth(session, payload):
     await _vram_guard("yue synth")
-    async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"synth failed: {resp.status}")
-        yue_id = (await resp.json())["id"]
-    dl = _poll_deadline()
-    while True:
-        _poll_check(dl, "synth")
-        await asyncio.sleep(0.5)
-        async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
-            st = await st_resp.json()
-            if st.get("status") == "done":
-                break
-            if st.get("status") in ("failed", "cancelled"):
-                oom = _engine_log_oom("yue")
-                if oom:
-                    print(f"[VRAM] OOM in engine log: {oom[-1]}")
-                    print("[VRAM] restarting yue engine to release memory...")
-                    try:
-                        await engine_restart("OOM detected in engine log")
-                    except Exception as e:
-                        print(f"[VRAM] OOM restart failed ({e})")
-                    raise RuntimeError("engine job failed (CUDA OOM — движок перезапущен, попробуй профиль Low VRAM)")
-                raise RuntimeError("engine job failed")
-    async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
-        raw = await res_resp.read()
-        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
-    items = [i for i in items if i["ext"] == "wav"] or items[:1]
-    if not items:
-        raise RuntimeError("engine returned no audio")
-    return items[0]["audio"]
+    return await _engines.yue_synth(session, YUE_BASE, payload, ENGINE_TIMEOUT_S,
+                                    log_oom=lambda: _engine_log_oom("yue"),
+                                    on_oom=_yue_oom_restart)
 
 async def _yue_tokenize(session, audio_bytes) -> str:
-    try:
-        form = aiohttp.FormData()
-        form.add_field("audio", audio_bytes, filename="ref.wav", content_type="audio/wav")
-        async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
-            if resp.status != 200:
-                print(f"[!!] tokenize: HTTP {resp.status} from /tokenize (no tokenizer route? check the --tokenizer flag on yue-server)")
-                return ""
-            jid = (await resp.json())["id"]
-        dl = _poll_deadline()
-        while True:
-            _poll_check(dl, "tokenize")
-            await asyncio.sleep(0.5)
-            async with session.get(f"{YUE_BASE}/job?id={jid}") as st_resp:
-                st = await st_resp.json()
-                if st.get("status") == "done":
-                    break
-                if st.get("status") in ("failed", "cancelled"):
-                    print("[!!] tokenize job FAILED in engine - binding will be OFF (vocals float, genre drifts)")
-                    print("     Top cause: models/MERT-v2-FullSong-Q8_0.gguf missing - the tokenizer GGUF expects it beside it.")
-                    print("     Check the yue-server console for '[Tokenizer] FATAL: ... expects ... beside it', then re-run download_all.py")
-                    return ""
-        async with session.get(f"{YUE_BASE}/job?id={jid}&result=1") as res_resp:
-            raw = await res_resp.read()
-            ctype = res_resp.headers.get("Content-Type", "")
-        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
-        for part in msg.walk():
-            if part.get_content_type() == "application/json":
-                codes = json.loads(part.get_payload(decode=True).decode("utf-8")).get("codes", "")
-                if codes:
-                    print(f"[Super] tokenize: {len([x for x in codes.split(',') if x.strip()])} codes")
-                else:
-                    print("[!!] tokenize: engine returned empty codes")
-                return codes
-        print(f"[!!] tokenize: no application/json part in engine answer (ctypes: {[p.get_content_type() for p in msg.walk()]})")
-    except Exception as e:
-        print(f"[Super] tokenize unavailable: {e}")
-    return ""
+    return await _engines.yue_tokenize(session, YUE_BASE, ENGINE_TIMEOUT_S, audio_bytes)
 
 async def _ace_minus(session, caption, duration):
-    """Instrumental minus from acestep.cpp (ACE-Step 1.5).
-
-    The server is synchronous: POST /synth answers with multipart/mixed
-    (audio + latent parts) after the full render, so this needs the long
-    ENGINE_TIMEOUT_S instead of the old /job polling API.
-    """
     await _vram_guard("ace minus")
-    payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav32", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
-    await _vram_guard("ace minus")
-    print(f"[ACE] /synth: dur={duration:.0f}s (LM + DiT render, can take a while - no progress until done)")
-    async with session.post(f"{ACE_BASE}/synth", json=payload,
-                            timeout=aiohttp.ClientTimeout(total=ENGINE_TIMEOUT_S)) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"ace synth failed: {resp.status}")
-        raw = await resp.read()
-    items = parse_multipart(raw, resp.headers.get("Content-Type", ""))
-    wav_items = [i for i in items if i["ext"] == "wav"]
-    if not wav_items:
-        raise RuntimeError("ace returned no audio")
-    return wav_items[0]["audio"]
+    return await _engines.ace_minus(session, ACE_BASE, caption, duration, ENGINE_TIMEOUT_S)
 
 async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
-    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
-    part = int(part_s * sr)
-    codes_parts = list()
-    for off in range(0, len(data) - sr // 2, part):
-        piece = data[off:off + part]
-        buf = io.BytesIO()
-        sf.write(buf, piece, sr, format="WAV", subtype="FLOAT")
-        c = await _yue_tokenize(session, buf.getvalue())
-        if not c:
-            print(f"[Super] long tokenize: part {len(codes_parts) + 1} failed at {off / sr:.0f}s")
-            return ""
-        codes_parts.append(c)
-    codes = ",".join(codes_parts)
-    print(f"[Super] long tokenize: {len(codes_parts)} parts, {len([x for x in codes.split(',') if x.strip()])} codes")
-    return codes
-
-def _slim_wav(audio_bytes, mono_16k=False):
-    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
-    if mono_16k:
-        step = max(1, int(round(sr / 16000.0)))
-        data = data[::step]
-        sr = sr // step
-        if data.shape[1] > 1:
-            data = data.mean(axis=1, keepdims=True)
-    elif data.shape[1] > 1:
-        data = data.mean(axis=1, keepdims=True)
-    buf = io.BytesIO()
-    sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
-    return buf.getvalue()
+    return await _engines.yue_tokenize_long(session, YUE_BASE, ENGINE_TIMEOUT_S, audio_bytes, part_s)
 
 async def _yue_transcribe(session, audio_bytes):
-    for slim in (False, True):
-        payload = _slim_wav(audio_bytes, mono_16k=slim)
-        form = aiohttp.FormData()
-        form.add_field("audio", payload, filename="minus.wav", content_type="audio/wav")
-        async with session.post(f"{YUE_BASE}/transcribe", data=form) as resp:
-            if resp.status == 413:
-                print(f"[Super] transcribe: 413 payload too large ({len(payload) // 1024 // 1024} MB), retrying smaller")
-                continue
-            if resp.status != 200:
-                raise RuntimeError(f"transcribe failed: {resp.status}")
-            job = await resp.json()
-            job_id = job["id"]
-            break
-    else:
-        raise RuntimeError("transcribe failed: 413")
-    dl = _poll_deadline()
-    while True:
-        _poll_check(dl, "transcribe")
-        await asyncio.sleep(1.0)
-        async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
-            st = await st_resp.json()
-            if st.get("status") == "done":
-                break
-            if st.get("status") in ("failed", "cancelled"):
-                raise RuntimeError("transcribe job failed")
-    async with session.get(f"{YUE_BASE}/job?id={job_id}&result=1") as res_resp:
-        raw = await res_resp.read()
-        ctype = res_resp.headers.get("Content-Type", "")
-        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
-        for part in msg.walk():
-            if part.get_content_type() == "application/json":
-                payload = json.loads(part.get_payload(decode=True).decode("utf-8"))
-                return (payload.get("abc") or "").strip()
-    return ""
+    return await _engines.yue_transcribe(session, YUE_BASE, ENGINE_TIMEOUT_S, audio_bytes)
 
 _yue_synth_base = _yue_synth
 
@@ -1183,26 +1045,8 @@ def _minus_provider(body):
     return "ace"
 
 async def _mm_minus(session, caption, duration):
-    """Instrumental minus from audio.cpp (MiniMax Music 3), experimental third engine.
-
-    Wire API mirrors acestep.cpp (/synth -> multipart wav); override path with
-    MM_SYNTH_PATH if the server build differs. 7B model: on 8 GB VRAM run only
-    in Low VRAM profile, never together with YuE2.
-    """
     await _vram_guard("minimax minus")
-    payload = {"caption": caption, "lyrics": "[Instrumental]",
-               "duration": round(float(duration), 1), "seed": -1}
-    print(f"[MiniMax] {MM_SYNTH_PATH}: dur={duration:.0f}s (7B - slow, no progress until done)")
-    async with session.post(f"{MM_BASE}{MM_SYNTH_PATH}", json=payload,
-                            timeout=aiohttp.ClientTimeout(total=ENGINE_TIMEOUT_S)) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"minimax synth failed: {resp.status}")
-        raw = await resp.read()
-    items = parse_multipart(raw, resp.headers.get("Content-Type", ""))
-    wav_items = [i for i in items if i["ext"] == "wav"]
-    if not wav_items:
-        raise RuntimeError("minimax returned no audio")
-    return wav_items[0]["audio"]
+    return await _engines.mm_minus(session, MM_BASE, MM_SYNTH_PATH, caption, duration, ENGINE_TIMEOUT_S)
 
 _ace_minus_base = _ace_minus
 
@@ -1683,7 +1527,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             _CURRENT_JOB.pop()
         ACTIVE_JOBS.pop(local_id, None)
 
-async def _run_repaint_job(local_id, track_id, chunk_no, seed):
+async def _run_repaint_job(local_id, track_id, chunk_no, seed, lyrics_override="", abc_override=""):
     job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"Repaint {chunk_no}", "style": "", "started": time.time()}
     _CURRENT_JOB.append(local_id)
     try:
@@ -1694,7 +1538,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
         q = next((x for x in (t.get("qc") or []) if x.get("chunk") == chunk_no), None)
         if not q:
             raise RuntimeError("chunk not found in track qc")
-        abc = t.get("abc") or ""
+        abc = (abc_override or "").strip() or (t.get("abc") or "")
         n_chunks = len([c for c in (t.get("chunks") or []) if c.get("chunk")])
         job["style"] = t.get("style", "")
         async with aiohttp.ClientSession() as session:
@@ -1703,9 +1547,9 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
                 frag = _abc_slice(abc, float(q.get("w_off") or 0.0), float(q["w_dur"]))
                 if not frag:
                     raise RuntimeError("пустой фрагмент партитуры")
-                vp = {"style": t.get("style", ""), "lyrics": q.get("lyr") or f"[{q.get('tag', '')}]", "abc": frag, "cot": "full", "duration": float(q.get("dur") or (float(q["w_dur"]) + 2.5)), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                vp = {"style": t.get("style", ""), "lyrics": (lyrics_override or "").strip() or q.get("lyr") or f"[{q.get('tag', '')}]", "abc": frag, "cot": "full", "duration": float(q.get("dur") or (float(q["w_dur"]) + 2.5)), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
             else:
-                lyr = q.get("lyr") or f"[{q.get('tag', '')}]\n[Fade Out]\n[End]"
+                lyr = (lyrics_override or "").strip() or q.get("lyr") or f"[{q.get('tag', '')}]\n[Fade Out]\n[End]"
                 vp = {"style": t.get("style", ""), "lyrics": lyr, "cot": "full", "duration": float(q.get("dur") or 30.0), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
             if seed and seed > 0:
                 vp["seed"] = seed
@@ -1978,6 +1822,8 @@ async def repaint_chunk(request: Request):
         seed = int(body.get("seed") or 0)
     except Exception:
         seed = 0
+    lyrics_override = str(body.get("lyrics") or "")
+    abc_override = str(body.get("abc") or "")
     if not track_id or chunk_no <= 0:
         return {"error": "нужны track_id и номер куска"}
     tracks = load_tracks()
@@ -1985,7 +1831,8 @@ async def repaint_chunk(request: Request):
     if not t or not any(c.get("chunk") == chunk_no for c in (t.get("chunks") or [])):
         return {"error": "кусок не найден (repaint доступен для супер-режима)"}
     local_id = uuid.uuid4().hex[:8]
-    asyncio.create_task(_run_repaint_job(local_id, track_id, chunk_no, seed))
+    asyncio.create_task(_run_repaint_job(local_id, track_id, chunk_no, seed,
+                                          lyrics_override, abc_override))
     return {"job_id": local_id}
 
 @app.post("/api/ai_lyrics")
@@ -2192,7 +2039,8 @@ async def api_engines():
         engines.append({"name": name, "port": port, "healthy": healthy,
                         "pid": pid, "alive": _pid_alive(pid)})
     gpu, procs = await asyncio.to_thread(_gpu_stats)
-    return {"engines": engines, "gpu": gpu, "gpu_procs": procs}
+    return {"engines": engines, "gpu": gpu, "gpu_procs": procs,
+            "max_seq": _current_max_seq()}
 
 @app.post("/api/engine/terminate")
 async def api_engine_terminate(body: dict):
@@ -2226,6 +2074,27 @@ async def api_engine_terminate(body: dict):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"kill failed: {e}")
     return {"ok": True, "pid": pid}
+
+@app.post("/api/engine/maxseq")
+async def api_engine_maxseq(body: dict):
+    """Hot-switch the yue engine --max-seq context window and restart it.
+
+    Bigger window = longer chunks/continuations, more VRAM. Applies on the
+    next engine start (launcher picks the override up via _yue_launch_cmd).
+    """
+    try:
+        v = int(body.get("value") or 0)
+    except Exception:
+        v = 0
+    if not (2048 <= v <= 32768):
+        return {"ok": False, "error": "max-seq must be 2048..32768"}
+    v_str = str(v)
+    changed = v_str != _current_max_seq()
+    MAX_SEQ_OVERRIDE["v"] = v_str
+    print(f"[Engine] max-seq -> {v_str} ({'restarting engine' if changed else 'already active'})")
+    if changed:
+        await engine_restart(f"max-seq -> {v_str}")
+    return {"ok": True, "max_seq": v_str, "restarted": changed}
 
 @app.get("/api/profiles")
 async def api_profiles_get():

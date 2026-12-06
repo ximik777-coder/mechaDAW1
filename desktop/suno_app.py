@@ -611,6 +611,10 @@ class MainWindow(QMainWindow):
         self.eng_btn.setToolTip("Перезапуск yue-server: лечит «движок выдохся» и зависшую привязку (1-3 мин)")
         self.eng_btn.clicked.connect(self.restart_engine)
         srow.addWidget(self.eng_btn)
+        self.seq_btn = QPushButton("📏 max-seq")
+        self.seq_btn.setToolTip("Контекстное окно движка --max-seq (2048-32768). Больше = длиннее куски, но больше VRAM. Движок перезапустится.")
+        self.seq_btn.clicked.connect(self.change_maxseq)
+        srow.addWidget(self.seq_btn)
         self.gpu_btn = QPushButton("📊 GPU")
         self.gpu_btn.setToolTip("Gold Compute Dashboard: GPU/VRAM/Temp/Power + процессы")
         self.gpu_btn.clicked.connect(self.open_gpu)
@@ -851,6 +855,34 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self.refresh()
+
+    def change_maxseq(self):
+        v, ok = QInputDialog.getInt(self, "max-seq",
+                                    "Контекстное окно движка (2048-32768):\n"
+                                    "Больше = длиннее куски, но больше VRAM.",
+                                    int(self._current_max_seq()), 2048, 32768, 1024)
+        if not ok:
+            return
+        self.seq_btn.setEnabled(False)
+        self.stat.setText(f"max-seq -> {v}: перезапуск движка... (1-3 мин)")
+        QApplication.processEvents()
+        try:
+            r = self.client.engine_maxseq(v)
+            if not r.get("ok"):
+                QMessageBox.warning(self, "max-seq", r.get("error") or "не применилось")
+            else:
+                QMessageBox.information(self, "max-seq", f"max-seq = {v} применено, движок перезапущен. 🟢")
+        except Exception as e:
+            QMessageBox.warning(self, "max-seq", f"Ошибка: {e}")
+        finally:
+            self.seq_btn.setEnabled(True)
+        self.refresh()
+
+    def _current_max_seq(self):
+        try:
+            return int(self.client.engines().get("max_seq") or 12288)
+        except Exception:
+            return 12288
 
     def restart_engine(self):
         if self.jobs:
@@ -1132,11 +1164,37 @@ class MainWindow(QMainWindow):
         if not t:
             return
         q = (t.get("qc") or [])[self.i_qc.row(it)]
-        seed, ok = QInputDialog.getText(self, "Repaint куска", "Seed (пусто = случайный):")
-        if not ok:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Repaint куска {q['chunk']} — редактор")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Seed (пусто = случайный):"))
+        seed_edit = QLineEdit()
+        lay.addWidget(seed_edit)
+        lay.addWidget(QLabel("Текст куска (пусто = как сохранено):"))
+        lyr_edit = QPlainTextEdit()
+        lyr_edit.setPlainText(str(q.get("lyr") or ""))
+        lyr_edit.setMinimumHeight(90)
+        lay.addWidget(lyr_edit)
+        lay.addWidget(QLabel("Партитура ABC куска (пусто = как сохранена):"))
+        abc_edit = QPlainTextEdit()
+        abc_edit.setPlaceholderText("X:1\nM:4/4\nQ:1/4=128\nK:Am\n...")
+        abc_edit.setMinimumHeight(90)
+        lay.addWidget(abc_edit)
+        btns = QHBoxLayout()
+        ok_btn = QPushButton("Перегенерировать")
+        cancel_btn = QPushButton("Отмена")
+        btns.addStretch(1)
+        btns.addWidget(ok_btn)
+        btns.addWidget(cancel_btn)
+        lay.addLayout(btns)
+        ok_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        dlg.resize(520, 480)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            self.client.repaint(t["id"], q["chunk"], seed.strip())
+            self.client.repaint(t["id"], q["chunk"], seed_edit.text().strip(),
+                                lyr_edit.toPlainText(), abc_edit.toPlainText())
             QMessageBox.information(self, "Repaint", f"Кусок {q['chunk']} перегенерируется — результат появится в списке")
         except StudioError as e:
             QMessageBox.warning(self, "Repaint", str(e))
