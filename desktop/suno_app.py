@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSlider, QSplitter, QVBoxLayout, QWidget)
+    QSlider, QVBoxLayout, QWidget)
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -596,8 +596,7 @@ class MainWindow(QMainWindow):
         self.jobs = []
         self.selected_id = None
         self.setWindowTitle("Suno Local Studio")
-        self.resize(1280, 800)
-        self.setMinimumSize(1180, 720)
+        self.resize(780, 560)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -629,13 +628,10 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.hw)
         root.addLayout(srow)
 
-        split = QSplitter()
-        split.setChildrenCollapsible(False)
-        root.addWidget(split, 1)
+        self._wins = {}
 
         self.create_panel = CreatePanel(self)
-        self.create_panel.setMinimumWidth(330)
-        split.addWidget(self.create_panel)
+        self._window("create", "Создать песню", self.create_panel, (460, 700))
 
         mid = QWidget()
         mlay = QVBoxLayout(mid)
@@ -666,7 +662,7 @@ class MainWindow(QMainWindow):
         self.tracks_list.itemSelectionChanged.connect(self.on_select)
         self.tracks_list.itemDoubleClicked.connect(lambda *_: self.play_sel())
         mlay.addWidget(self.tracks_list, 1)
-        split.addWidget(mid)
+        self._window("library", "Очередь и библиотека", mid, (540, 680))
 
         right = QWidget()
         rlay = QVBoxLayout(right)
@@ -690,7 +686,6 @@ class MainWindow(QMainWindow):
         self.profile_box.setToolTip("VRAM Guardian: кап кусков, перерывы движка и резерв видеопамяти")
         self.profile_box.activated.connect(self._on_profile_changed)
         prow.addWidget(self.profile_box, 1)
-        rlay.addLayout(prow)
         self.repair_btn = QPushButton("🩺 Диагностика аудио")
         self.repair_btn.setObjectName("ghost")
         self.repair_btn.clicked.connect(self.open_repair)
@@ -721,24 +716,40 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.proj_btn)
         rlay.addWidget(self.env_btn)
         rlay.addWidget(self.bench_btn)
-        rlay.addWidget(self.con, 1)
-        rlay.addWidget(self.eff)
-        split.addWidget(right)
-        split.setSizes([380, 480, 380])
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setStretchFactor(2, 1)
+        self._window("con", "Конструктор", self.con, (460, 560))
+        self._window("eff", "Эффекты", self.eff, (420, 660))
+        self._window("track", "Трек: инфо + QC", right, (480, 720))
 
         # --- DAW area: timeline + mixer ---
-        daw = QHBoxLayout()
+        daww = QWidget()
+        daw = QHBoxLayout(daww)
+        daw.setContentsMargins(0, 0, 0, 0)
         self.timeline_w = TimelineWidget(self)
         self.mixer = MixerPanel(self)
         self.mixer.setFixedWidth(300)
         daw.addWidget(self.timeline_w, 1)
         daw.addWidget(self.mixer)
-        root.addLayout(daw)
+        self._window("daw", "DAW: таймлайн + микшер", daww, (1000, 420))
         self.timeline_w.on_play_chunk = self.play_url
         self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
+
+        # --- hub: big buttons ---
+        grid = QGridLayout()
+        hub_btns = [("Создать песню", "create"),
+                    ("Очередь и библиотека", "library"),
+                    ("Трек: инфо + QC", "track"),
+                    ("DAW: таймлайн + микшер", "daw"),
+                    ("Конструктор", "con"),
+                    ("Эффекты", "eff")]
+        for n, (text, key) in enumerate(hub_btns):
+            b = QPushButton(text)
+            b.setMinimumHeight(48)
+            b.clicked.connect(lambda _=False, k=key: self.toggle_win(k))
+            grid.addWidget(b, n // 2, n % 2)
+        grid.addWidget(QLabel("Профиль (VRAM Guardian):"), 3, 0)
+        grid.addWidget(self.profile_box, 3, 1)
+        root.addLayout(grid)
+        root.addStretch(1)
 
         # --- player bar (Spotify-style) ---
         prow = QHBoxLayout()
@@ -793,9 +804,32 @@ class MainWindow(QMainWindow):
         self.t_sys.start(2000)
         self.sysload()
 
+    def _window(self, key, title, widget, size):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(*size)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(widget)
+        self._wins[key] = dlg
+        return dlg
+
+    def toggle_win(self, key):
+        dlg = self._wins.get(key)
+        if dlg is None:
+            return
+        if dlg.isVisible():
+            dlg.hide()
+        else:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+
     def closeEvent(self, ev):
         st = QSettings("SunoLocal", "Studio")
-        st.setValue("win/geometry", self.saveGeometry())
+        st.setValue("hub/geometry", self.saveGeometry())
+        for dlg in list(getattr(self, "_wins", {}).values()):
+            dlg.close()
         super().closeEvent(ev)
 
     # ---------- data ----------
@@ -1288,12 +1322,10 @@ def main():
     app.setFont(QFont("Segoe UI", 10))
     win = MainWindow()
     st = QSettings("SunoLocal", "Studio")
-    geo = st.value("win/geometry")
+    geo = st.value("hub/geometry")
     if geo is not None:
         win.restoreGeometry(geo)
-        win.show()
-    else:
-        win.showMaximized()
+    win.show()
     return app.exec()
 
 
