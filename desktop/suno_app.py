@@ -294,6 +294,10 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.dot)
         srow.addWidget(self.stat)
         srow.addStretch(1)
+        self.eng_btn = QPushButton("🔄 Движок")
+        self.eng_btn.setToolTip("Перезапуск yue-server: лечит «движок выдохся» и зависшую привязку (1-3 мин)")
+        self.eng_btn.clicked.connect(self.restart_engine)
+        srow.addWidget(self.eng_btn)
         self.hw = QLabel("")
         self.hw.setObjectName("muted")
         srow.addWidget(self.hw)
@@ -463,6 +467,29 @@ class MainWindow(QMainWindow):
                 pass
             self.refresh()
 
+    def restart_engine(self):
+        if self.jobs:
+            QMessageBox.warning(self, "Движок",
+                                "Идёт генерация — сначала отмени задачи (двойной клик по очереди).")
+            return
+        if QMessageBox.question(self, "Движок",
+                                "Перезапустить yue-server? Модель загрузится заново (1-3 мин)."
+                                ) != QMessageBox.StandardButton.Yes:
+            return
+        self.eng_btn.setEnabled(False)
+        self.stat.setText("Перезапуск движка... (1-3 мин, не закрывай студию)")
+        QApplication.processEvents()
+        ok = False
+        try:
+            ok = bool(self.client.engine_restart().get("ok"))
+        except Exception as e:
+            QMessageBox.warning(self, "Движок", f"Ошибка перезапуска: {e}")
+        finally:
+            self.eng_btn.setEnabled(True)
+        if ok:
+            QMessageBox.information(self, "Движок", "Движок перезапущен и здоров. 🟢")
+        self.refresh()
+
     def on_select(self):
         items = self.tracks_list.selectedItems()
         if not items:
@@ -479,7 +506,10 @@ class MainWindow(QMainWindow):
         self.i_lyr.setPlainText(t.get("lyrics") or "[Instrumental]")
         self.i_qc.clear()
         for q in (t.get("qc") or []):
-            self.i_qc.addItem(f"Кусок {q['chunk']} ({q['tag']}): привязка {'✓' if q.get('ref') else '✗'}, {q.get('dur', 0):.0f}s")
+            why = q.get("why", "")
+            extra = f" • {why}" if why and why != "ok" else ""
+            self.i_qc.addItem(f"Кусок {q['chunk']} ({q['tag']}): привязка {'✓' if q.get('ref') else '✗'}"
+                              f", {q.get('dur', 0):.0f}s{extra}")
         self.con.load(t)
         self.p_title.setText(t["title"])
         self.play_url(t.get("url", ""))

@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import ctypes
 import importlib.util
 import os
 import shutil
@@ -31,7 +32,18 @@ ENGINE_WAIT_S = 300.0   # Q8_0 model load into VRAM can be slow
 STUDIO_WAIT_S = 60.0
 STOP_GRACE_S = 8.0
 
-YUE_EXE = os.path.join(BASE, "engine_win", "yue-server.exe")
+YUE_EXE_CANDIDATES = ("yue2-server.exe", "yue-server.exe")
+
+
+def _find_yue_exe():
+    for name in YUE_EXE_CANDIDATES:
+        p = os.path.join(BASE, "engine_win", name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(BASE, "engine_win", YUE_EXE_CANDIDATES[-1])
+
+
+YUE_EXE = _find_yue_exe()
 ACE_EXE = os.path.join(BASE, "acestep", "ace-server.exe")
 
 # CUDA runtime DLLs the engine needs next to yue-server.exe. The engine zip
@@ -166,7 +178,11 @@ def _free_port(port):
 
 
 def _gpu_info():
-    """Return (name, used_mi, total_mi) or None if nvidia-smi is unavailable."""
+    """Return (name, used_mi, total_mi) or None if nvidia-smi is unavailable.
+
+    A frozen nvidia-smi (engines chewing the GPU) must never hang the
+    launcher: the 3s timeout is enforced and any failure returns None.
+    """
     exe = shutil.which("nvidia-smi") or (r"C:\Windows\System32\nvidia-smi.exe" if os.name == "nt" else None)
     if not exe or not os.path.exists(exe):
         return None
@@ -176,6 +192,9 @@ def _gpu_info():
             capture_output=True, text=True, timeout=3).stdout
         parts = out.strip().splitlines()[0].split(", ")
         return (parts[0], float(parts[1]), float(parts[2]))
+    except subprocess.TimeoutExpired:
+        print("  [!!] nvidia-smi timed out (GPU busy?) - skipping GPU info")
+        return None
     except Exception:
         return None
 
@@ -272,8 +291,22 @@ def _pidfiles():
 
 
 def _alive(pid):
+    """True if the process is running. Windows-safe: os.kill(pid, 0) would
+    actually TERMINATE the process there (TerminateProcess), so use
+    OpenProcess(SYNCHRONIZE) instead."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            k = ctypes.windll.kernel32
+            SYNCHRONIZE = 0x00100000
+            h = k.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not h:
+                return False
+            k.CloseHandle(h)
+            return True
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -366,12 +399,14 @@ def cmd_run(specs, desktop=False):
         print("[!!] environment check failed - fix [!!] rows above (models: python download_all.py)")
         return 1
     os.makedirs(LOG_DIR, exist_ok=True)
+    with open(os.path.join(LOG_DIR, "launcher.pid"), "w") as f:
+        f.write(str(os.getpid()))
     if desktop:
         for spc in specs:
             if spc["port"] == 8088:
                 spc["env"] = dict(os.environ, STUDIO_NO_BROWSER="1")
 
-    procs = list()
+    procs = list()  # (proc, spec) - studio.py reads specs to revive engines
     try:
         for spc in specs:
             if _exe_missing(spc):
@@ -391,7 +426,7 @@ def cmd_run(specs, desktop=False):
                         raise RuntimeError(f"{spc['name']}: port {spc['port']} is stuck - see logs/, try 'python launcher.py --stop'")
                     continue
             proc = start_proc(spc)
-            procs.append(proc)
+            procs.append((proc, spc))
             wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
             hint = ""
             if spc["port"] == 8087:
@@ -417,18 +452,42 @@ def cmd_run(specs, desktop=False):
         print("=" * 58)
         print(" READY: http://127.0.0.1:8088  (Ctrl+C to stop everything)")
         print("=" * 58)
+        restarts = {"n": 0, "t": time.monotonic()}
         while True:
             time.sleep(2)
             if desk is not None and desk.poll() is not None:
                 print("[..] desktop window closed - stopping backend")
                 break
-            for p in procs:
-                if p.poll() is not None:
-                    raise RuntimeError(f"a child process exited (code {p.returncode}) - stopping all")
+            for p, spc in list(procs):
+                if p.poll() is None:
+                    continue
+                if spc["port"] == 8087:
+                    now = time.monotonic()
+                    if now - restarts["t"] > 600.0:
+                        restarts["n"] = 0
+                        restarts["t"] = now
+                    restarts["n"] += 1
+                    if restarts["n"] > 10:
+                        raise RuntimeError("yue engine died 10 times in 10 min - giving up (see logs/)")
+                    print(f"[..] {spc['name']} exited (code {p.returncode}) - auto-restart #{restarts['n']}")
+                    procs.remove((p, spc))
+                    np = start_proc(spc)
+                    procs.append((np, spc))
+                    if wait_health(spc["port"], spc["path"], np, ENGINE_WAIT_S, spc["name"],
+                                   "auto-restart: reloading model into VRAM (1-3 min)"):
+                        print(f"  [OK] {spc['name']}: healthy again on port {spc['port']}")
+                    else:
+                        print(f"  [!!] {spc['name']}: not healthy after auto-restart - keep watching")
+                    break
+                raise RuntimeError(f"a child process exited (code {p.returncode}) - stopping all")
     except KeyboardInterrupt:
         print("\n[..] Ctrl+C - stopping engines and studio...")
     finally:
         stop_all(procs)
+        try:
+            os.remove(os.path.join(LOG_DIR, "launcher.pid"))
+        except OSError:
+            pass
         print("[OK] all stopped. Logs are in logs/")
     return 0
 

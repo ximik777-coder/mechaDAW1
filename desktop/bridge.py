@@ -64,6 +64,15 @@ class StudioClient:
     def cancel(self, job_id):
         return self._req("POST", f"/api/cancel/{job_id}")
 
+    def engine_restart(self):
+        """Restart yue-server via the backend. Model reload takes minutes."""
+        old = self.timeout
+        self.timeout = 330
+        try:
+            return self._req("POST", "/api/engine/restart")
+        finally:
+            self.timeout = old
+
     def like(self, track_id):
         return self._req("POST", f"/api/tracks/{track_id}/like")
 
