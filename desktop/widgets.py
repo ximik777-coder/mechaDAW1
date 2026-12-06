@@ -22,6 +22,11 @@ from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QPushButton,
 
 from theme import ACCENT, VIOLET, clip_color, cover_pair  # noqa: F401
 
+try:
+    from widgets_kenny import ArcGaugeWidget as _ArcGauge
+except Exception:  # widgets_kenny unavailable -> keep classic Gauge
+    _ArcGauge = None
+
 import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -388,10 +393,11 @@ class GpuDashboard(QWidget):
         self.resize(760, 560)
         lay = QVBoxLayout(self)
         grow = QHBoxLayout()
-        self.g_gpu = Gauge("GPU", "%")
-        self.g_vram = Gauge("VRAM", "%")
-        self.g_temp = Gauge("Temp", "°C")
-        self.g_pow = Gauge("Power", "W")
+        g_cls = _ArcGauge or Gauge
+        self.g_gpu = g_cls("GPU", "%")
+        self.g_vram = g_cls("VRAM", "%")
+        self.g_temp = g_cls("Temp", "°C")
+        self.g_pow = g_cls("Power", "W")
         for g in (self.g_gpu, self.g_vram, self.g_temp, self.g_pow):
             grow.addWidget(g, 1)
         lay.addLayout(grow, 2)

@@ -99,10 +99,10 @@ class ScoreFxTest(unittest.TestCase):
         self.assertEqual(tracks[0]["rebuild"]["fade_in"], 0.5)
 
     def test_clip_color_by_section(self):
-        self.assertEqual(clip_color("chorus 1"), "#ec4899")
-        self.assertEqual(clip_color("VERSE"), "#f97316")
-        self.assertEqual(clip_color("Intro"), "#38bdf8")
-        self.assertEqual(clip_color("Кусок 9", 2), "#22c55e")
+        self.assertEqual(clip_color("chorus 1"), "#9B78C8")
+        self.assertEqual(clip_color("VERSE"), "#34B37A")
+        self.assertEqual(clip_color("Intro"), "#5D9BD3")
+        self.assertEqual(clip_color("Кусок 9", 2), "#9B78C8")
 
     def test_cover_pair_deterministic(self):
         self.assertEqual(cover_pair("abc"), cover_pair("abc"))

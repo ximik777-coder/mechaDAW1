@@ -18,11 +18,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bridge import StudioClient, StudioError  # noqa: E402
 from theme import QSS, ACCENT  # noqa: E402
-from widgets import (GpuDashboard, MixerPanel, SpectrumView, TimelineWidget,
+from widgets import (GpuDashboard, MixerPanel, SpectrumView,
                      TrackDelegate, EQCurve)  # noqa: E402
+from widgets_kenny import SectionTimelineWidget  # noqa: E402
 from planner import parse_bpm  # noqa: E402
 from PySide6.QtCore import Qt, QSettings, QTimer, QUrl  # noqa: E402
-from PySide6.QtGui import QColor, QFont  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QKeySequence  # noqa: E402
+from PySide6.QtWidgets import QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -35,7 +37,7 @@ try:
 except Exception:
     HAVE_PLAYER = False
 
-ACCENT = "#f97316"
+ACCENT = "#e06d2b"
 
 
 class ConstructorPanel(QWidget):
@@ -51,7 +53,7 @@ class ConstructorPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self.title = QLabel("🎛 Конструктор")
         self.title.setObjectName("head")
-        self.title.setStyleSheet("color:#8b5cf6;")
+        self.title.setStyleSheet("color:#8b78c6;")
         lay.addWidget(self.title)
         self.list = QListWidget()
         lay.addWidget(self.list)
@@ -197,7 +199,7 @@ class CreatePanel(QWidget):
         self.smart = QCheckBox("Smart Producer (Авто-сек + Анти-стык)")
         self.smart.setChecked(True)
         self.super_ = QCheckBox("🏆 Супер-режим (минус → вокал → склейка)")
-        self.super_.setStyleSheet("color:#f97316;")
+        self.super_.setStyleSheet("color:#e06d2b;")
         self.hybrid = QCheckBox("🧿 Гибрид (минус от ACE-Step)")
         self.hybrid.setStyleSheet("color:#eab308;")
         self.mmminus = QCheckBox("🧿 Гибрид-2: минус от MiniMax (audio.cpp, 7B)")
@@ -588,6 +590,31 @@ class EffectsPanel(QWidget):
                              self.eq_dict())
 
 
+class _KennyTimeline(SectionTimelineWidget):
+    """Warm Kenny Pro arrangement view fed by the backend timeline payload."""
+
+    def __init__(self, app):
+        super().__init__(None)
+        self.app = app
+
+    def set_data(self, tl):
+        qc_map = getattr(self.app, "_qc_map", {}) or {}
+        chunks = []
+        for c in (tl or {}).get("chunks") or []:
+            rec = dict(c)
+            try:
+                q = qc_map.get(int(c.get("chunk")))
+            except (TypeError, ValueError):
+                q = None
+            if q:
+                rec["ref"] = bool(q.get("ref"))
+                why = str(q.get("why") or "")
+                rec["fallback"] = "fallback" in why.lower()
+                rec["qc"] = "stutter" if q.get("stutter") else None
+            chunks.append(rec)
+        self.set_chunks(chunks, bpm=(tl or {}).get("bpm"))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -605,7 +632,7 @@ class MainWindow(QMainWindow):
         # --- status strip ---
         srow = QHBoxLayout()
         self.dot = QLabel("●")
-        self.dot.setStyleSheet("color:#ef4444;")
+        self.dot.setStyleSheet("color:#d94854;")
         self.stat = QLabel("Бэкенд не отвечает — запусти start_suno.bat")
         self.stat.setObjectName("muted")
         srow.addWidget(self.dot)
@@ -724,7 +751,7 @@ class MainWindow(QMainWindow):
         daww = QWidget()
         daw = QHBoxLayout(daww)
         daw.setContentsMargins(0, 0, 0, 0)
-        self.timeline_w = TimelineWidget(self)
+        self.timeline_w = _KennyTimeline(self)
         self.mixer = MixerPanel(self)
         self.mixer.setFixedWidth(300)
         daw.addWidget(self.timeline_w, 1)
@@ -732,6 +759,7 @@ class MainWindow(QMainWindow):
         self._window("daw", "DAW: таймлайн + микшер", daww, (1000, 420))
         self.timeline_w.on_play_chunk = self.play_url
         self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
+        self.timeline_w.on_repaint = lambda c: self.repaint_chunk_no(c.get("chunk"))
 
         # --- hub: big buttons ---
         grid = QGridLayout()
@@ -756,6 +784,7 @@ class MainWindow(QMainWindow):
         self.pp = QPushButton("▶")
         self.pp.setFixedWidth(44)
         self.pp.clicked.connect(self.toggle_play)
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.toggle_play)
         self.p_title = QLabel("Нет трека")
         self.p_time = QLabel("0:00 / 0:00")
         self.p_time.setObjectName("muted")
@@ -846,11 +875,11 @@ class MainWindow(QMainWindow):
         try:
             self.tracks, self.jobs = self.client.tracks()
         except Exception:
-            self.dot.setStyleSheet("color:#ef4444;")
+            self.dot.setStyleSheet("color:#d94854;")
             self.stat.setText("Бэкенд не отвечает — запусти start_suno.bat")
             return
         if any(j.get("yue_ok") for j in self.jobs) or self.client.online():
-            self.dot.setStyleSheet("color:#22c55e;")
+            self.dot.setStyleSheet("color:#34b37a;")
             self.stat.setText("Онлайн" + self._breather_suffix())
         else:
             self.dot.setStyleSheet("color:#eab308;")
@@ -1037,6 +1066,12 @@ class MainWindow(QMainWindow):
         self.con.load(t)
         self.eff.load_spectrum(t["id"])
         self.p_title.setText(t["title"])
+        self._qc_map = {}
+        for q in (t.get("qc") or []):
+            try:
+                self._qc_map[int(q["chunk"])] = q
+            except (KeyError, TypeError, ValueError):
+                pass
         self.timeline_w.set_data(None)
         self.mixer.load([])
         try:
@@ -1224,6 +1259,14 @@ class MainWindow(QMainWindow):
         eq_txt = f", EQ {eqd['low']:+.1f}/{eqd['mid']:+.1f}/{eqd['high']:+.1f} dB" if eqd else ""
         self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s{eq_txt} собрана.")
         self.refresh()
+
+    def repaint_chunk_no(self, no):
+        t = self._track()
+        for r, q in enumerate((t or {}).get("qc") or []):
+            if q.get("chunk") == no:
+                self.i_qc.setCurrentRow(r)
+                self.repaint_chunk(self.i_qc.item(r))
+                return
 
     def repaint_chunk(self, it):
         t = self._track()
