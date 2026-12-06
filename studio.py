@@ -1166,6 +1166,21 @@ def _abc_slice(abc, start_s, dur_s):
         return ""
     return "\n".join(header + out) + "\n"
 
+def _abc_unfold(abc, n):
+    """Repeat the music body of an ABC score n times (header kept once)."""
+    lines = (abc or "").strip().splitlines()
+    if n <= 1 or not lines:
+        return abc
+    header, body = list(), list()
+    for ln in lines:
+        if not body and len(ln) >= 2 and ln[0].isalpha() and ln[1] == ":":
+            header.append(ln)
+        else:
+            body.append(ln)
+    if not body:
+        return abc
+    return "\n".join(header + body * n) + "\n"
+
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = int(body.get("steps", 48))
     try:
@@ -1258,6 +1273,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
             if abc_score:
                 score_dur = _abc_duration(abc_score)
+                unfold_target = (m_dur - 5.0) if m_dur > 0 else sum(sec_durs)
+                if score_dur > 0 and 0 < score_dur < unfold_target * 0.95:
+                    n_unfold = min(12, int(-(-unfold_target // score_dur)))
+                    abc_score = _abc_unfold(abc_score, n_unfold)
+                    score_dur = _abc_duration(abc_score)
+                    print(f"[Super] score shorter than lyrics plan: unfolded x{n_unfold} -> {score_dur:.0f}s")
                 avail = max(0.0, m_dur - 5.0) if m_dur > 0 else max(0.0, score_dur - 3.0)
                 total = sum(sec_durs)
                 if total > avail > 0:
