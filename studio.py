@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 import eq as _eq
+import profiles as _profiles
 import repair as _repair
 import store as _store
 
@@ -29,6 +30,27 @@ ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
 ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
 VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
 VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
+_PROFILE = {"name": _profiles.normalize(os.environ.get("ENGINE_PROFILE"))}
+_VRAM_PEAK = _profiles.PeakMeter()
+
+def _profile():
+    return _profiles.get_profile(_PROFILE["name"])
+
+def _chunk_cap():
+    return float(_profile()["chunk_cap"])
+
+def _breather_every():
+    return int(_profile()["breather_every"])
+
+def _logs_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+
+def _engine_log_oom(engine="yue"):
+    """Scan the engine log tail for CUDA OOM lines ([] when clean/no log)."""
+    fname = _profiles.ENGINE_LOG_FILES.get(engine, "")
+    if not fname:
+        return []
+    return _profiles.scan_oom(_profiles.read_log_tail(os.path.join(_logs_dir(), fname)))
 YUE_PORT = 8087
 ENGINE_BREATHER_EVERY_N = int(os.environ.get("ENGINE_BREATHER_EVERY_N", "4"))
 ENGINE_RESTART_HEALTH_S = float(os.environ.get("ENGINE_RESTART_HEALTH_S", "300"))
@@ -46,12 +68,13 @@ async def _vram_guard(what):
             return
         used, total = vram
         free = total - used
-        if free >= VRAM_MIN_FREE_MI:
+        need = _profile()["min_free_mi"]
+        if free >= need:
             if not first:
                 print(f"[VRAM] {what}: {free:.0f} MiB free — go")
             return
         if first:
-            print(f"[VRAM] {what}: only {free:.0f}/{total:.0f} MiB free (need {VRAM_MIN_FREE_MI:.0f}), waiting up to {VRAM_WAIT_S:.0f}s...")
+            print(f"[VRAM] {what}: only {free:.0f}/{total:.0f} MiB free (need {need:.0f}), waiting up to {VRAM_WAIT_S:.0f}s...")
             first = False
         if time.monotonic() >= deadline:
             print(f"[VRAM] {what}: still low after {VRAM_WAIT_S:.0f}s — trying anyway")
@@ -1344,7 +1367,7 @@ def _split_long_sections(sections, style, max_lines=4):
     out = list()
     for tag, text in sections:
         lines = [l for l in text.splitlines() if l.strip()]
-        dur = section_duration(tag, text, _plan_bpm(style), floor=25.0, cap=90.0)
+        dur = section_duration(tag, text, _plan_bpm(style), floor=25.0, cap=_chunk_cap())
         if len(lines) <= max_lines or dur <= 30.0:
             out.append((tag, text))
             continue
@@ -1442,6 +1465,15 @@ async def _yue_synth(session, payload):
             if st.get("status") == "done":
                 break
             if st.get("status") in ("failed", "cancelled"):
+                oom = _engine_log_oom("yue")
+                if oom:
+                    print(f"[VRAM] OOM in engine log: {oom[-1]}")
+                    print("[VRAM] restarting yue engine to release memory...")
+                    try:
+                        await engine_restart("OOM detected in engine log")
+                    except Exception as e:
+                        print(f"[VRAM] OOM restart failed ({e})")
+                    raise RuntimeError("engine job failed (CUDA OOM — движок перезапущен, попробуй профиль Low VRAM)")
                 raise RuntimeError("engine job failed")
     async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
         raw = await res_resp.read()
@@ -1497,6 +1529,7 @@ async def _ace_minus(session, caption, duration):
     (audio + latent parts) after the full render, so this needs the long
     ENGINE_TIMEOUT_S instead of the old /job polling API.
     """
+    await _vram_guard("ace minus")
     payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav32", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
     await _vram_guard("ace minus")
     print(f"[ACE] /synth: dur={duration:.0f}s (LM + DiT render, can take a while - no progress until done)")
@@ -1774,7 +1807,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             for i, (tag, text) in enumerate(() if abc_score else sections):
                 if local_id not in ACTIVE_JOBS:
                     return
-                if ENGINE_BREATHER_EVERY_N > 0 and chunks_since_restart >= ENGINE_BREATHER_EVERY_N:
+                if _breather_every() > 0 and chunks_since_restart >= _breather_every():
                     print(f"[Super] preventive engine breather: {chunks_since_restart} chunks since last restart")
                     ACTIVE_JOBS[local_id]["stage"] = "Передышка движка: перезапуск yue-server..."
                     try:
@@ -2373,6 +2406,7 @@ def _nvidia_info():
             parts = out.strip().splitlines()[0].split(",")
             gpu = float(parts[0])
             vram = (float(parts[1]), float(parts[2]))
+            _VRAM_PEAK.update(vram[0], time.strftime("%H:%M"))
         except Exception:
             pass
     _NV_CACHE.update(t=now, gpu=gpu, vram=vram)
@@ -2501,6 +2535,36 @@ async def api_engine_terminate(body: dict):
         raise HTTPException(status_code=500, detail=f"kill failed: {e}")
     return {"ok": True, "pid": pid}
 
+@app.get("/api/profiles")
+async def api_profiles_get():
+    return {
+        "current": _PROFILE["name"],
+        "profiles": [dict(name=k, **v) for k, v in _profiles.PROFILES.items()],
+    }
+
+@app.post("/api/profiles")
+async def api_profiles_set(body: dict):
+    name = _profiles.normalize(str(body.get("name", "")))
+    if str(body.get("name", "")).strip().lower() not in _profiles.PROFILES:
+        return {"ok": False, "error": "unknown profile", "current": _PROFILE["name"]}
+    changed = name != _PROFILE["name"]
+    _PROFILE["name"] = name
+    if changed:
+        print(f"[Profile] active: {name} (cap {_profile()['chunk_cap']:.0f}s, breather {_profile()['breather_every']}, reserve {_profile()['min_free_mi']:.0f} MiB)")
+    return {"ok": True, "current": name}
+
+@app.get("/api/vram")
+async def api_vram():
+    gpu, vram = _nvidia_info()
+    return {
+        "used_mi": vram[0] if vram else None,
+        "total_mi": vram[1] if vram else None,
+        "peak": _VRAM_PEAK.as_dict(),
+        "reserve_mi": _profile()["min_free_mi"],
+        "profile": _PROFILE["name"],
+        "oom_yue": _engine_log_oom("yue")[-3:],
+    }
+
 @app.get("/api/sysload")
 async def api_sysload():
     cpu = _cpu_percent()
@@ -2511,6 +2575,8 @@ async def api_sysload():
         "ram": {"used_gb": round(ram[0] / 2**30, 1), "total_gb": round(ram[1] / 2**30, 1), "pct": round(ram[2])} if ram else None,
         "gpu": int(gpu) if gpu is not None else None,
         "vram": {"used_gb": round(vram[0] / 1024, 1), "total_gb": round(vram[1] / 1024, 1), "pct": round(vram[0] * 100.0 / vram[1])} if vram else None,
+        "vram_peak": _VRAM_PEAK.as_dict(),
+        "profile": _PROFILE["name"],
     }
 
 @app.on_event("startup")

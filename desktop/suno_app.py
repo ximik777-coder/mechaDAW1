@@ -669,6 +669,13 @@ class MainWindow(QMainWindow):
         self.i_qc.itemDoubleClicked.connect(self.repaint_chunk)
         self.con = ConstructorPanel(self)
         self.eff = EffectsPanel(self)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("Профиль:"))
+        self.profile_box = QComboBox()
+        self.profile_box.setToolTip("VRAM Guardian: кап кусков, перерывы движка и резерв видеопамяти")
+        self.profile_box.activated.connect(self._on_profile_changed)
+        prow.addWidget(self.profile_box, 1)
+        rlay.addLayout(prow)
         self.repair_btn = QPushButton("🩺 Диагностика аудио")
         self.repair_btn.setObjectName("ghost")
         self.repair_btn.clicked.connect(self.open_repair)
@@ -747,6 +754,7 @@ class MainWindow(QMainWindow):
         self.gpu_win = None
 
         self.refresh()
+        self._load_profiles()
         self.t_refresh = QTimer(self)
         self.t_refresh.timeout.connect(self.refresh)
         self.t_refresh.start(3000)
@@ -966,6 +974,35 @@ class MainWindow(QMainWindow):
             self.msg("Диагностика", "Сначала выбери трек в библиотеке.")
             return
         RepairDialog(self, t).exec()
+
+    def _load_profiles(self):
+        try:
+            d = self.client.profiles_get()
+        except Exception:
+            return
+        self.profile_box.blockSignals(True)
+        self.profile_box.clear()
+        for p in d.get("profiles", []):
+            self.profile_box.addItem(f"{p['name']} — {p.get('title', '')}", p["name"])
+        cur = d.get("current", "")
+        idx = self.profile_box.findData(cur)
+        if idx >= 0:
+            self.profile_box.setCurrentIndex(idx)
+        self.profile_box.blockSignals(False)
+
+    def _on_profile_changed(self, idx):
+        name = self.profile_box.itemData(idx)
+        if not name:
+            return
+        try:
+            d = self.client.profiles_set(name)
+        except Exception as e:
+            QMessageBox.warning(self, "Профиль", str(e))
+            return
+        if d.get("ok"):
+            self.msg("Профиль", f"Активен: {name} (кап кусков и резерв VRAM обновлены)")
+        else:
+            QMessageBox.warning(self, "Профиль", d.get("error", "ошибка"))
 
     def open_ab(self):
         t = self._track()
