@@ -612,6 +612,12 @@ async def api_ab_decide(track_id: str, body: dict):
         rep.append({"chunk": n, "child": child_id, "version": res.get("version"),
                     "backup": os.path.basename(backup), "at": time.strftime("%H:%M")})
     save_tracks(tracks)
+    if parent is not None:
+        try:
+            await asyncio.to_thread(_songproj.build, parent, OUTPUT_DIR, _chunk_cap())
+            print(f"[Project] auto-rebuilt for {track_id} (A/B accept)")
+        except Exception as pe:
+            print(f"[Project] auto-rebuild failed: {pe}")
     return {"ok": True, "decision": "accept", "chunk": n, "url": res.get("url"), "version": res.get("version")}
 
 @app.get("/api/tracks/{track_id}/score")
@@ -973,6 +979,13 @@ def _split_long_sections(sections, style, max_lines=4):
             out.append((f"{tag} {j + 1}/{len(parts)}", "\n".join(p)))
     return out
 
+
+def _style_with_key(style, key):
+    """Append the detected key to an engine style prompt (', C major key')."""
+    name = str((key or {}).get("name") or "").strip()
+    if not name:
+        return style
+    return f"{style.rstrip(' ,;')}, {name} key"
 
 async def _yue_synth(session, payload):
     await _vram_guard("yue synth")
@@ -1420,6 +1433,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     w_tags = " + ".join(sections[j][0] for j in w_idx2)
                     sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + "\n[Fade Out]\n[End]"
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): вокал по нотам"
+                    t0 = time.perf_counter()
                     vp = {"style": style, "lyrics": sec_lyr, "abc": frag, "cot": "full", "duration": w_dur + 2.5, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                     if seed > 0:
                         vp["seed"] = seed
@@ -1442,7 +1456,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         data, sr = _fit_sample_rate(data, sr, sr_ref)
                     data = trim_parasitic_tail(data, sr)
                     n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5})
+                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5, "gen_s": round(time.perf_counter() - t0, 1)})
                     chunks.append(data.astype(np.float32))
             chunks_since_restart = 0
             for i, (tag, text) in enumerate(() if abc_score else sections):
@@ -1460,6 +1474,8 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 sec_lyr = f"[{tag}]\n{text}"
                 sec_dur = sec_durs[i]
                 inst, codes = None, ""
+                t0 = time.perf_counter()
+                style_i = _style_with_key(style, minus_key) if minus_key else style
                 if ext_codes:
                     n_all = len([x for x in ext_codes.split(",") if x.strip()])
                     off = sec_lens[-1]
@@ -1471,13 +1487,22 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     codes = ext_codes
                 else:
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
-                    inst = await _yue_synth(session, {"style": style, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
+                    inst = await _yue_synth(session, {"style": style_i, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
                     if local_id not in ACTIVE_JOBS:
                         return
                     try:
                         inst_dur_dbg = sf.info(io.BytesIO(inst)).duration
                     except Exception:
                         inst_dur_dbg = -1.0
+                    if minus_key is None and inst_dur_dbg > 0:
+                        try:
+                            idata, isr = sf.read(io.BytesIO(inst), always_2d=True)
+                            minus_key = await asyncio.to_thread(_keydetect.detect_key, idata, isr)
+                        except Exception:
+                            minus_key = None
+                        if minus_key:
+                            style_i = _style_with_key(style, minus_key)
+                            print(f"[Super] chunk {i + 1}: minus key {minus_key['name']} (conf {minus_key['confidence']:.2f}) - style hint for next chunks")
                     cap_inst = inst_dur_dbg - 2.5 if inst_dur_dbg > 0 else sec_dur
                     voc_dur = max(10.0, min(sec_dur, cap_inst))
                     print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
@@ -1505,7 +1530,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     total_dur = voc_dur
                     src_end = src_start + voc_dur
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                vp = {"style": style_i, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
@@ -1573,7 +1598,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
                 n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)})
                 chunks.append(data.astype(np.float32))
                 chunks_since_restart += 1
             if not chunks:
