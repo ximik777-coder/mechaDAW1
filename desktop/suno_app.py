@@ -798,6 +798,15 @@ class MainWindow(QMainWindow):
         super().closeEvent(ev)
 
     # ---------- data ----------
+    def _breather_suffix(self):
+        bi = getattr(self, "_breather_info", None)
+        if not bi:
+            return ""
+        n, every = bi
+        if every <= 0:
+            return f" · кусков без передышки: {n}"
+        return f" · передышка {n}/{every}"
+
     def refresh(self):
         try:
             self.tracks, self.jobs = self.client.tracks()
@@ -807,7 +816,7 @@ class MainWindow(QMainWindow):
             return
         if any(j.get("yue_ok") for j in self.jobs) or self.client.online():
             self.dot.setStyleSheet("color:#22c55e;")
-            self.stat.setText("Онлайн")
+            self.stat.setText("Онлайн" + self._breather_suffix())
         else:
             self.dot.setStyleSheet("color:#eab308;")
             self.stat.setText("Студия работает, движок 8087 спит — запусти start_suno.bat")
@@ -837,6 +846,14 @@ class MainWindow(QMainWindow):
             d = self.client.sysload()
         except Exception:
             return
+        self._eng_tick = getattr(self, "_eng_tick", 0) + 1
+        if self._eng_tick % 6 == 1:
+            try:
+                e = self.client.engines()
+                self._breather_info = (int(e.get("chunks_since_restart") or 0),
+                                       int(e.get("breather_every") or 0))
+            except Exception:
+                pass
         parts = []
         parts.append(f"CPU {d['cpu']}%" if d.get("cpu") is not None else "CPU n/a")
         if d.get("ram"):
