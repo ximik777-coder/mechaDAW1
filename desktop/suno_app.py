@@ -197,7 +197,9 @@ class CreatePanel(QWidget):
         self.super_.setStyleSheet("color:#f97316;")
         self.hybrid = QCheckBox("🧿 Гибрид (минус от ACE-Step)")
         self.hybrid.setStyleSheet("color:#eab308;")
-        for w in (self.inst, self.smart, self.super_, self.hybrid):
+        self.mmminus = QCheckBox("🧿 Гибрид-2: минус от MiniMax (audio.cpp, 7B)")
+        self.mmminus.setStyleSheet("color:#22d3ee;")
+        for w in (self.inst, self.smart, self.super_, self.hybrid, self.mmminus):
             v.addWidget(w)
         lay.addWidget(g2)
 
@@ -235,6 +237,7 @@ class CreatePanel(QWidget):
             "auto_duration": self.smart.isChecked(),
             "super_mode": self.super_.isChecked(),
             "ace_minus": self.hybrid.isChecked(),
+            "minus_engine": "minimax" if self.mmminus.isChecked() else "",
             "duration": 270,
             "batch_size": "1" if self.batch.currentIndex() == 0 else "2",
             "output_format": "wav32",

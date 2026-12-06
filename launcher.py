@@ -67,6 +67,20 @@ ACE_MODELS = [
 ]
 
 
+MINIMAX_DIR = os.path.join(BASE, "minimax")
+MINIMAX_EXE = os.path.join(MINIMAX_DIR, "audio-server.exe")
+MINIMAX_MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-Music3-7B-Q8_0.gguf")
+
+
+def spec_minimax():
+    return {"name": "MiniMax Engine", "port": 8090, "path": "/health",
+            "required": False,
+            "cmd": [MINIMAX_EXE, "--model", f"models/{MINIMAX_MODEL}",
+                    "--host", "127.0.0.1", "--port", "8090"],
+            "cwd": MINIMAX_DIR, "exe": MINIMAX_EXE,
+            "models": [f"minimax/models/{MINIMAX_MODEL}"]}
+
+
 def yue_cmd():
     return [YUE_EXE,
             "--model", "models/YuE2-3B-Q8_0.gguf",
@@ -516,7 +530,7 @@ def main(argv=None):
     ap.add_argument("--desktop", action="store_true",
                     help="run the native PySide6 window instead of the browser")
     a = ap.parse_args(argv)
-    specs = [spec_yue(), spec_ace(), spec_studio()]
+    specs = [spec_yue(), spec_ace(), spec_minimax(), spec_studio()]
     if a.check:
         return cmd_check(specs)
     if a.stop:

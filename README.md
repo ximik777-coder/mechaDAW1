@@ -93,6 +93,20 @@ YuE2 поёт поверх (cover-режим ABC). Транскрибёр `Sheet
 ### 🤖 AI-текст (опционально)
 Кнопка «AI» у поля текста: локальная LLM пишет текст по теме. Нужен Ollama: `ollama pull llama3.2` + `ollama serve`. Модель — переменная `OLLAMA_MODEL`.
 
+## 🥁 Третий движок: MiniMax Music 3 (эксперимент, Этап 18)
+
+Альтернативный минус-движок через `audio.cpp` (GGUF: `huggingface.co/audio-cpp/MiniMax-Music3-GGUF`, модель 7B).
+Опциональный, как ACE-Step: нет папки `minimax/` — студия работает как раньше.
+
+Установка:
+1. Скачай `audio-server.exe` (audio.cpp) и `MiniMax-Music3-7B-Q8_0.gguf` (имя можно поменять переменной `MINIMAX_MODEL`).
+2. Положи: `minimax/audio-server.exe` и `minimax/models/MiniMax-Music3-7B-Q8_0.gguf`.
+3. Лаунчер сам поднимет движок на порту 8090 (проверка `python launcher.py --check` покажет строку MiniMax).
+
+Использование: в супер-режиме включи «Гибрид» + галку «🎵 Гибрид-2: минус от MiniMax» — минус сгенерит MiniMax вместо ACE-Step, вокал поёт YuE2 как обычно. Отчёт бенчмарка покажет отдельный вид операции `minimax`.
+
+⚠️ На 8 ГБ VRAM: 7B-модель тестировать только в Low VRAM-профиле и никогда вместе с YuE2 (движки работают последовательно, но модель MiniMax остаётся в памяти — при OOM перезапусти audio-server).
+
 ## 🧱 Архитектура
 
 | Файл | Назначение |
@@ -118,6 +132,8 @@ YuE2 поёт поверх (cover-режим ABC). Транскрибёр `Sheet
 | `ENGINE_RESTART_HEALTH_S` | `300` | сколько секунд ждать `/health` после рестарта движка |
 | `OLLAMA_MODEL` | `llama3.2` | модель для AI-текста |
 | `STUDIO_NO_BROWSER` | — | не открывать браузер при старте |
+| `MM_BASE` / `MM_SYNTH_PATH` | `http://127.0.0.1:8090` / `/synth` | адрес третьего движка MiniMax (audio.cpp) |
+| `MINIMAX_MODEL` | `MiniMax-Music3-7B-Q8_0.gguf` | файл модели в `minimax/models/` |
 
 ## ❓ Troubleshooting
 

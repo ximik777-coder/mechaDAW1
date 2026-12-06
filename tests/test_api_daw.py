@@ -100,7 +100,7 @@ class DawApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         d = r.json()
         names = [e["name"] for e in d["engines"]]
-        self.assertEqual(names, ["YuE2 CUDA Engine", "ACE-Step Engine", "Studio"])
+        self.assertEqual(names, ["YuE2 CUDA Engine", "ACE-Step Engine", "MiniMax Engine", "Studio"])
         for e in d["engines"]:
             self.assertIn("port", e)
             self.assertIn("healthy", e)
