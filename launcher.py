@@ -58,6 +58,13 @@ YUE_MODELS = [
     "models/SheetSage2-Q8_0.gguf",
 ]
 
+ACE_MODELS = [
+    "acestep-5Hz-lm-4B-Q8_0.gguf",
+    "Qwen3-Embedding-0.6B-Q8_0.gguf",
+    "acestep-v15-turbo-Q8_0.gguf",
+    "vae-BF16.gguf",
+]
+
 
 def yue_cmd():
     return [YUE_EXE,
@@ -79,7 +86,8 @@ def spec_ace():
     return {"name": "ACE-Step Engine", "port": 8089, "path": "/health",
             "required": False, "cmd": [ACE_EXE, "--models", "models",
                                        "--host", "127.0.0.1", "--port", "8089"],
-            "cwd": os.path.join(BASE, "acestep"), "exe": ACE_EXE}
+            "cwd": os.path.join(BASE, "acestep"), "exe": ACE_EXE,
+            "models": [f"acestep/models/{n}" for n in ACE_MODELS]}
 
 
 def spec_studio():

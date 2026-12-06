@@ -1089,25 +1089,21 @@ async def _yue_tokenize(session, audio_bytes) -> str:
     return ""
 
 async def _ace_minus(session, caption, duration):
-    payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav16", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
+    """Instrumental minus from acestep.cpp (ACE-Step 1.5).
+
+    The server is synchronous: POST /synth answers with multipart/mixed
+    (audio + latent parts) after the full render, so this needs the long
+    ENGINE_TIMEOUT_S instead of the old /job polling API.
+    """
+    payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav32", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
     await _vram_guard("ace minus")
-    async with session.post(f"{ACE_BASE}/synth", json=payload) as resp:
+    print(f"[ACE] /synth: dur={duration:.0f}s (LM + DiT render, can take a while - no progress until done)")
+    async with session.post(f"{ACE_BASE}/synth", json=payload,
+                            timeout=aiohttp.ClientTimeout(total=ENGINE_TIMEOUT_S)) as resp:
         if resp.status != 200:
             raise RuntimeError(f"ace synth failed: {resp.status}")
-        ace_id = (await resp.json())["id"]
-    dl = _poll_deadline()
-    while True:
-        _poll_check(dl, "ace synth")
-        await asyncio.sleep(1.0)
-        async with session.get(f"{ACE_BASE}/job?id={ace_id}") as st_resp:
-            st = await st_resp.json()
-            if st.get("status") == "done":
-                break
-            if st.get("status") in ("failed", "cancelled"):
-                raise RuntimeError("ace job failed")
-    async with session.get(f"{ACE_BASE}/job?id={ace_id}&result=1") as res_resp:
-        raw = await res_resp.read()
-        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
+        raw = await resp.read()
+    items = parse_multipart(raw, resp.headers.get("Content-Type", ""))
     wav_items = [i for i in items if i["ext"] == "wav"]
     if not wav_items:
         raise RuntimeError("ace returned no audio")
