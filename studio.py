@@ -70,6 +70,20 @@ ENGINE_BREATHER_EVERY_N = int(os.environ.get("ENGINE_BREATHER_EVERY_N", "4"))
 ENGINE_RESTART_HEALTH_S = float(os.environ.get("ENGINE_RESTART_HEALTH_S", "300"))
 _ENGINE_LOCK = asyncio.Lock()
 _ENGINE_RESTARTS = {"count": 0}
+_ENGINE_BREATHER = {"chunks": 0}
+
+
+def _breather_count():
+    return _ENGINE_BREATHER["chunks"]
+
+
+def _breather_bump():
+    _ENGINE_BREATHER["chunks"] += 1
+    return _ENGINE_BREATHER["chunks"]
+
+
+def _breather_reset():
+    _ENGINE_BREATHER["chunks"] = 0
 
 async def _vram_guard(what):
     """Wait for enough free VRAM before a heavy engine job.
@@ -248,6 +262,7 @@ async def engine_restart(reason=""):
     """
     async with _ENGINE_LOCK:
         _ENGINE_RESTARTS["count"] += 1
+        _breather_reset()
         n = _ENGINE_RESTARTS["count"]
         print(f"[Engine] restart #{n} ({reason}): stopping yue engine on port {YUE_PORT}...")
         supervised = _launcher_pid_alive()
@@ -1270,6 +1285,14 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 for wi, (w_off, w_dur, w_idx2) in enumerate(windows):
                     if local_id not in ACTIVE_JOBS:
                         return
+                    if _breather_every() > 0 and _breather_count() >= _breather_every():
+                        print(f"[Super] preventive engine breather (cover): {_breather_count()} windows since last restart")
+                        ACTIVE_JOBS[local_id]["stage"] = "Передышка движка: перезапуск yue-server..."
+                        try:
+                            await engine_restart(f"preventive breather after {_breather_count()} cover windows")
+                        except Exception as e:
+                            print(f"[Super] preventive restart failed ({e}) - continuing anyway")
+                        _breather_reset()
                     frag = _abc_slice(abc_score, w_off, w_dur)
                     if not frag:
                         print(f"[Super] cover window {wi + 1}: empty abc fragment, skipped")
@@ -1302,18 +1325,18 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
                     qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5, "gen_s": round(time.perf_counter() - t0, 1)})
                     chunks.append(data.astype(np.float32))
-            chunks_since_restart = 0
+                    _breather_bump()
             for i, (tag, text) in enumerate(() if abc_score else sections):
                 if local_id not in ACTIVE_JOBS:
                     return
-                if _breather_every() > 0 and chunks_since_restart >= _breather_every():
-                    print(f"[Super] preventive engine breather: {chunks_since_restart} chunks since last restart")
+                if _breather_every() > 0 and _breather_count() >= _breather_every():
+                    print(f"[Super] preventive engine breather: {_breather_count()} chunks since last restart")
                     ACTIVE_JOBS[local_id]["stage"] = "Передышка движка: перезапуск yue-server..."
                     try:
-                        await engine_restart(f"preventive breather after {chunks_since_restart} chunks")
+                        await engine_restart(f"preventive breather after {_breather_count()} chunks")
                     except Exception as e:
                         print(f"[Super] preventive restart failed ({e}) - continuing anyway")
-                    chunks_since_restart = 0
+                    _breather_reset()
                 qc_why = "ok"
                 sec_lyr = f"[{tag}]\n{text}"
                 sec_dur = sec_durs[i]
@@ -1402,7 +1425,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                             ok_re = await engine_restart(f"binding failed 2x at chunk {i + 1}")
                         except Exception as e_re:
                             print(f"[Super] engine restart failed ({e_re})")
-                        chunks_since_restart = 0
+                        _breather_reset()
                         if ok_re:
                             ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): третья попытка привязки"
                             try:
@@ -1444,7 +1467,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
                 qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)})
                 chunks.append(data.astype(np.float32))
-                chunks_since_restart += 1
+                _breather_bump()
             if not chunks:
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
@@ -2040,7 +2063,10 @@ async def api_engines():
                         "pid": pid, "alive": _pid_alive(pid)})
     gpu, procs = await asyncio.to_thread(_gpu_stats)
     return {"engines": engines, "gpu": gpu, "gpu_procs": procs,
-            "max_seq": _current_max_seq()}
+            "max_seq": _current_max_seq(),
+            "breather_every": _breather_every(),
+            "chunks_since_restart": _breather_count(),
+            "engine_restarts": _ENGINE_RESTARTS["count"]}
 
 @app.post("/api/engine/terminate")
 async def api_engine_terminate(body: dict):
