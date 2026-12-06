@@ -69,10 +69,14 @@ projects/<id>/
   `GET /api/benchmark` → отчёт в `logs/benchmark_<date>.json`, кнопка «📊 Бенчмарк» в desktop.
 - [ ] per-chunk тайминги: писать `gen_s` в qc-записи каждого куска для тонкого сравнения профилей.
 
-## 8. 🥉 Третий движок: MiniMax Music 3 (осторожно)
+## 8. 🥉 Третий движок: MiniMax Music 3 (осторожно) ✅ (Этап 18)
 - GGUF: `huggingface.co/audio-cpp/MiniMax-Music3-GGUF`, запуск через `audio.cpp`.
 - Модель 7B — на 8 ГБ VRAM тестировать только в Low VRAM-профиле и вне сессий Гибрида.
 - Подключение по образцу ACE-Step (`acestep.cpp` → третий модуль + env-флаги).
+- [x] **Этап 18 сделан**: клиент `_mm_minus` (+ `minus_engine` в теле генерации, галка «🎵 Гибрид-2»),
+  `spec_minimax()` в launcher (порт 8090, опционально), minimax в envcheck и `/api/engines`,
+  вид операции `minimax` в бенчмарке.
+- [ ] Реальный тест на 8 ГБ VRAM (Low VRAM-профиль, вне Гибрида с ACE): качество и скорость минуса.
 
 ## 9. 🧪 environment_check.py ✅ (Этап 14)
 **Зачем**: диагностика вместо гаданий по логам.

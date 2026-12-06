@@ -2,6 +2,17 @@
 
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 
+## [Не издано] — Этап 18
+
+### Этап 18 — 🥁 Третий движок: MiniMax Music 3 (audio.cpp, эксперимент)
+- Новый клиент `_mm_minus` в studio.py: минус от MiniMax Music 3 по образцу ACE-Step (POST `/synth` → multipart WAV), адрес и путь настраиваются `MM_BASE` / `MM_SYNTH_PATH` (порт 8090).
+- Выбор движка минуса: тело генерации `minus_engine: "minimax"` (галка «🎵 Гибрид-2» в desktop рядом с «Гибрид»); по умолчанию — ACE-Step, поведение без изменений.
+- Замер в Benchmark Manager: отдельный вид операции `minimax` (длительность, ok-флаг, профиль).
+- launcher.py: опциональный `spec_minimax()` — папка `minimax/audio-server.exe` + `minimax/models/<MINIMAX_MODEL>`, порт 8090; нет папки — лаунчер продолжает без него.
+- environment_check: движок minimax (порт 8090) в проверке движков и портов.
+- `/api/engines` и terminate знают «MiniMax Engine».
+- +8 тестов (итого 151, все зелёные).
+
 ## [Не издано] — Этап 17
 
 ### Этап 17 — 🧱 Разнос studio.py на модули (слой audio/) + launcher --check + автосборка проекта

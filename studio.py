@@ -37,6 +37,8 @@ from audioops import (_binding_window, _chunk_is_dead, _detect_stutter, _fade_in
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
+MM_BASE = os.environ.get("MM_BASE", "http://127.0.0.1:8090")
+MM_SYNTH_PATH = os.environ.get("MM_SYNTH_PATH", "/synth")
 ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
 VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
 VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
@@ -1161,6 +1163,34 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
             _benchmark.record_event, _logs_dir(), "tokenize",
             time.perf_counter() - t0, _PROFILE["name"])
 
+def _minus_provider(body):
+    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'."""
+    if body.get("ace_minus") and str(body.get("minus_engine") or "").strip().lower() == "minimax":
+        return "minimax"
+    return "ace"
+
+async def _mm_minus(session, caption, duration):
+    """Instrumental minus from audio.cpp (MiniMax Music 3), experimental third engine.
+
+    Wire API mirrors acestep.cpp (/synth -> multipart wav); override path with
+    MM_SYNTH_PATH if the server build differs. 7B model: on 8 GB VRAM run only
+    in Low VRAM profile, never together with YuE2.
+    """
+    await _vram_guard("minimax minus")
+    payload = {"caption": caption, "lyrics": "[Instrumental]",
+               "duration": round(float(duration), 1), "seed": -1}
+    print(f"[MiniMax] {MM_SYNTH_PATH}: dur={duration:.0f}s (7B - slow, no progress until done)")
+    async with session.post(f"{MM_BASE}{MM_SYNTH_PATH}", json=payload,
+                            timeout=aiohttp.ClientTimeout(total=ENGINE_TIMEOUT_S)) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"minimax synth failed: {resp.status}")
+        raw = await resp.read()
+    items = parse_multipart(raw, resp.headers.get("Content-Type", ""))
+    wav_items = [i for i in items if i["ext"] == "wav"]
+    if not wav_items:
+        raise RuntimeError("minimax returned no audio")
+    return wav_items[0]["audio"]
+
 _ace_minus_base = _ace_minus
 
 async def _ace_minus(session, caption, duration):
@@ -1174,6 +1204,22 @@ async def _ace_minus(session, caption, duration):
     finally:
         await asyncio.to_thread(
             _benchmark.record_event, _logs_dir(), "minus",
+            time.perf_counter() - t0, _PROFILE["name"],
+            {"ok": ok, "duration": float(duration or 0.0)})
+
+_mm_minus_base = _mm_minus
+
+async def _mm_minus(session, caption, duration):
+    t0 = time.perf_counter()
+    ok = True
+    try:
+        return await _mm_minus_base(session, caption, duration)
+    except Exception:
+        ok = False
+        raise
+    finally:
+        await asyncio.to_thread(
+            _benchmark.record_event, _logs_dir(), "minimax",
             time.perf_counter() - t0, _PROFILE["name"],
             {"ok": ok, "duration": float(duration or 0.0)})
 
@@ -1278,14 +1324,19 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
                 ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
                 ace_cap = (ace_cap + ", " if ace_cap else "") + "instrumental, no vocals"
-                ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от ACE-Step ({int(total_dur)}s)"
-                print(f"[Super] ACE hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
+                prov = _minus_provider(body)
+                mm_fn = _mm_minus if prov == "minimax" else _ace_minus
+                eng_tag = "MiniMax" if prov == "minimax" else "ACE-Step"
+                minus_tag = "🎵 MiniMax минус" if prov == "minimax" else "🧟 ACE минус"
+                minus_suffix = "mm-minus" if prov == "minimax" else "ace-minus"
+                ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от {eng_tag} ({int(total_dur)}s)"
+                print(f"[Super] {eng_tag} hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
                 try:
-                    minus = await _ace_minus(session, ace_cap, total_dur)
+                    minus = await mm_fn(session, ace_cap, total_dur)
                 except RuntimeError as e:
-                    print(f"[Super] ACE minus failed at {total_dur:.0f}s ({e}), retrying with 300s cap")
+                    print(f"[Super] {eng_tag} minus failed at {total_dur:.0f}s ({e}), retrying with 300s cap")
                     total_dur = min(total_dur, 300.0)
-                    minus = await _ace_minus(session, ace_cap, total_dur)
+                    minus = await mm_fn(session, ace_cap, total_dur)
                 mdata, msr = sf.read(io.BytesIO(minus), always_2d=True)
                 mdata = trim_parasitic_tail(mdata, msr)
                 mdata = _trim_fade_tail(mdata, msr)
@@ -1296,7 +1347,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     m_dur = sf.info(io.BytesIO(minus)).duration
                 except Exception:
                     m_dur = -1.0
-                minus_name = f"{uuid.uuid4().hex[:10]}-ace-minus.wav"
+                minus_name = f"{uuid.uuid4().hex[:10]}-{minus_suffix}.wav"
                 with open(os.path.join(OUTPUT_DIR, minus_name), "wb") as f:
                     f.write(minus)
                 print(f"[Super] ACE minus ready: {m_dur:.1f}s, saved output/{minus_name}")
@@ -1554,7 +1605,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             if abc_score:
                 chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
             if ace_minus_file:
-                chunk_files.insert(1, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
+                chunk_files.insert(1, {"tag": minus_tag, "url": f"/output/{ace_minus_file}"})
             if not minus_key:
                 try:
                     minus_key = _keydetect.detect_key(glued, sr_ref)
@@ -2100,6 +2151,7 @@ def _gpu_stats():
 async def api_engines():
     specs = (("YuE2 CUDA Engine", 8087, "/health"),
              ("ACE-Step Engine", 8089, "/health"),
+             ("MiniMax Engine", 8090, "/health"),
              ("Studio", 8088, "/api/health"))
     engines = list()
     for name, port, path in specs:
@@ -2129,7 +2181,7 @@ async def api_engine_terminate(body: dict):
     if pid == os.getpid():
         raise HTTPException(status_code=400, detail="refusing to kill the studio itself")
     known = set()
-    for name in ("YuE2 CUDA Engine", "ACE-Step Engine", "Studio"):
+    for name in ("YuE2 CUDA Engine", "ACE-Step Engine", "MiniMax Engine", "Studio"):
         p = _pidfile_pid(name)
         if p:
             known.add(p)
