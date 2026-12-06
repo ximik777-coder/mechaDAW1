@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
+import benchmark as _benchmark
 import environment_check as _envcheck
 import eq as _eq
 import keydetect as _keydetect
@@ -1614,6 +1615,61 @@ async def _yue_transcribe(session, audio_bytes):
                 return (payload.get("abc") or "").strip()
     return ""
 
+_yue_synth_base = _yue_synth
+
+async def _yue_synth(session, payload):
+    """Timed wrapper: records synth duration to the benchmark event log."""
+    t0 = time.perf_counter()
+    ok = True
+    try:
+        return await _yue_synth_base(session, payload)
+    except Exception:
+        ok = False
+        raise
+    finally:
+        await asyncio.to_thread(
+            _benchmark.record_event, _logs_dir(), "synth",
+            time.perf_counter() - t0, _PROFILE["name"],
+            {"ok": ok, "duration": float(payload.get("duration") or 0.0)})
+
+_yue_tokenize_long_base = _yue_tokenize_long
+
+async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
+    t0 = time.perf_counter()
+    try:
+        return await _yue_tokenize_long_base(session, audio_bytes, part_s)
+    finally:
+        await asyncio.to_thread(
+            _benchmark.record_event, _logs_dir(), "tokenize",
+            time.perf_counter() - t0, _PROFILE["name"])
+
+_ace_minus_base = _ace_minus
+
+async def _ace_minus(session, caption, duration):
+    t0 = time.perf_counter()
+    ok = True
+    try:
+        return await _ace_minus_base(session, caption, duration)
+    except Exception:
+        ok = False
+        raise
+    finally:
+        await asyncio.to_thread(
+            _benchmark.record_event, _logs_dir(), "minus",
+            time.perf_counter() - t0, _PROFILE["name"],
+            {"ok": ok, "duration": float(duration or 0.0)})
+
+_yue_transcribe_base = _yue_transcribe
+
+async def _yue_transcribe(session, audio_bytes):
+    t0 = time.perf_counter()
+    try:
+        return await _yue_transcribe_base(session, audio_bytes)
+    finally:
+        await asyncio.to_thread(
+            _benchmark.record_event, _logs_dir(), "transcribe",
+            time.perf_counter() - t0, _PROFILE["name"])
+
 def _abc_duration(abc):
     qpm, beats, body, bars = 120.0, 4.0, False, 0
     for ln in abc.splitlines():
@@ -2660,6 +2716,17 @@ async def api_keycheck(track_id: str):
     rows = await asyncio.to_thread(_work)
     return {"id": track_id, "key": t.get("key", ""), "chunks": rows,
             "all_ok": all(r.get("next_ok", True) for r in rows)}
+
+@app.get("/api/benchmark")
+async def api_benchmark():
+    """Benchmark report: engine op timings + QC stats -> JSON + logs/benchmark_<ts>.json."""
+    tracks = await asyncio.to_thread(load_tracks)
+    events = await asyncio.to_thread(_benchmark.load_events, _logs_dir())
+    rep = _benchmark.summarize(events, tracks, _VRAM_PEAK.as_dict(), _PROFILE["name"])
+    path = await asyncio.to_thread(_benchmark.save_report, _logs_dir(), rep)
+    rep["saved"] = path
+    print(f"[Benchmark] report: {len(events)} events, saved {path or '(failed)'}")
+    return rep
 
 @app.get("/api/envcheck")
 async def api_envcheck(hash: int = 0):

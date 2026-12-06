@@ -692,6 +692,9 @@ class MainWindow(QMainWindow):
         self.env_btn = QPushButton("🩺 Диагностика")
         self.env_btn.setObjectName("ghost")
         self.env_btn.clicked.connect(self.open_envcheck)
+        self.bench_btn = QPushButton("📊 Бенчмарк")
+        self.bench_btn.setObjectName("ghost")
+        self.bench_btn.clicked.connect(self.open_benchmark)
         rlay.addWidget(self.i_title)
         rlay.addWidget(self.i_style)
         rlay.addWidget(QLabel("Текст"))
@@ -703,6 +706,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.score_btn)
         rlay.addWidget(self.proj_btn)
         rlay.addWidget(self.env_btn)
+        rlay.addWidget(self.bench_btn)
         rlay.addWidget(self.con, 1)
         rlay.addWidget(self.eff)
         split.addWidget(right)
@@ -1053,6 +1057,32 @@ class MainWindow(QMainWindow):
                 parts.append(f"     → {c['fix']}")
         head = "🟢 Окружение в порядке" if d.get("ok") else "🔴 Есть проблемы — чини ❌ строки"
         QMessageBox.information(self, "🩺 Диагностика окружения", head + "\n\n" + "\n".join(parts))
+
+    def open_benchmark(self):
+        try:
+            d = self.client.benchmark()
+        except Exception as e:
+            QMessageBox.warning(self, "📊 Бенчмарк", f"Бэкенд не отвечает: {e}")
+            return
+        lines = []
+        vp = d.get("vram_peak") or {}
+        if vp.get("peak_mi"):
+            lines.append(f"Пик VRAM: {vp['peak_mi']:.0f} MiB")
+        for kind, a in (d.get("ops") or {}).items():
+            lines.append(f"{kind}: {a['count']}x, avg {a['avg_s']}s, max {a['max_s']}s, всего {a['total_s']}s")
+        for prof, a in (d.get("by_profile") or {}).items():
+            lines.append(f"  профиль {prof}: {a['count']}x, avg {a['avg_s']}s")
+        qc = d.get("qc") or {}
+        rr = qc.get("ref_rate")
+        lines.append(f"Треки: {qc.get('tracks', 0)}, куски: {qc.get('chunks', 0)}, "
+                     f"привязок: {qc.get('bound', 0)}, fallback: {qc.get('fallbacks', 0)}"
+                     + (f" (ref-rate {rr:.0%})" if rr is not None else ""))
+        lines.append(f"Повторов: {qc.get('retries', 0)}, стуттеров: {qc.get('stutters', 0)}, "
+                     f"аудио всего: {qc.get('audio_s', 0)}s")
+        if d.get("saved"):
+            lines.append(f"\nОтчёт: {d['saved']}")
+        QMessageBox.information(self, "📊 Бенчмарк",
+                                "\n".join(lines) if lines else "Пока нет данных — сгенерируй хоть один трек.")
 
     def open_ab(self):
         t = self._track()

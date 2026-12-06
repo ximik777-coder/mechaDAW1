@@ -60,11 +60,14 @@ projects/<id>/
 - Перенести библиотеку в SQLite (очередь уже на нём — `output/jobs.db`).
 - Атомарные записи, схема с миграциями, JSON только как экспорт.
 
-## 7. 📊 Benchmark Manager
+## 7. 📊 Benchmark Manager ✅ (Этап 16)
 **Зачем**: понимать, что даёт каждая настройка на RTX 3050.
 - Замер: время на кусок (минус/токенизация/вокал), пиковая VRAM, частота fallback'ов
   и статтеров при разных `ENGINE_BREATHER_EVERY_N`, max-seq, длинах секций.
 - Отчёт в `logs/benchmark_<date>.json` — данные для выбора профиля из п.2.
+- [x] **Этап 16 сделан**: `benchmark.py` (JSONL-события synth/tokenize/minus/transcribe + пик VRAM),
+  `GET /api/benchmark` → отчёт в `logs/benchmark_<date>.json`, кнопка «📊 Бенчмарк» в desktop.
+- [ ] per-chunk тайминги: писать `gen_s` в qc-записи каждого куска для тонкого сравнения профилей.
 
 ## 8. 🥉 Третий движок: MiniMax Music 3 (осторожно)
 - GGUF: `huggingface.co/audio-cpp/MiniMax-Music3-GGUF`, запуск через `audio.cpp`.
