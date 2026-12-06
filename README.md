@@ -19,3 +19,19 @@
 3. `editor/diamond.html` — мастеринг-редактор (открыть в браузере).
 
 Подробности по режимам (Супер, Гибрид, партитура ABC, repaint, seed) — см. README v1: https://github.com/ximik777-coder/suno_local#readme
+
+## 🧟 Второй движок: ACE-Step (этап 2)
+[acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) — нативный C++/GGML движок ACE-Step 1.5 (CUDA), MIT. Даёт минусы с лучшими аранжировками и переходами, а в Гибриде YuE2 поёт поверх его инструментала.
+
+Установка (один раз, ~7.9 ГБ):
+```
+python download_all.py --ace
+```
+Положит в `acestep/`: `ace-server.exe` + ggml DLL (CUDA) и 4 GGUF в `acestep/models/` (LM 4B, Qwen3-Embedding, DiT Turbo, VAE).
+
+Запуск: `start_suno.bat` поднимет ACE сам (порт 8089, опционально — без папки `acestep/` студия работает как обычно). Проверка: `python launcher.py --check`.
+
+Важно на 8 ГБ VRAM:
+- ACE грузит модели по запросу и сам свапает LM→DiT; с YuE2 их не держать в VRAM одновременно.
+- В Гибриде сначала ACE генерит минус (синхронно, без прогресса — это нормально, до нескольких минут), потом YuE2 поёт поверх нот.
+- Long-минус кап 570 с (лимит движка 600 с).
