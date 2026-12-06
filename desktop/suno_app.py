@@ -1366,10 +1366,29 @@ class MainWindow(QMainWindow):
         self.pp.setText("||" if st == QMediaPlayer.PlayingState else "▶")
 
 
+def _app_icon_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, os.pardir, "assets", "icon.png"),
+        os.path.join(here, "assets", "icon.png"),
+    ]
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        candidates.append(os.path.join(base, "assets", "icon.png"))
+    for c in candidates:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
 def main():
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
     app.setFont(QFont("Segoe UI", 10))
+    icon_path = _app_icon_path()
+    if icon_path:
+        from PySide6.QtGui import QIcon
+        app.setWindowIcon(QIcon(icon_path))
     win = MainWindow()
     st = QSettings("SunoLocal", "Studio")
     geo = st.value("hub/geometry")

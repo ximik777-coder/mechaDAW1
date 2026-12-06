@@ -1,3 +1,5 @@
+<img align="right" width="96" alt="Suno Local Studio" src="assets/icon.png">
+
 # 🎸 Suno Local Studio v2.0
 
 **Локальная студия ИИ-музыки без облаков и подписок.** Два движка на твоей CUDA-карте,
@@ -41,6 +43,18 @@ start_suno.bat
 Поднимает YuE2 (порт 8087), ACE-Step (8089, если скачан) и студию. PySide6 установлен →
 нативное окно; нет → браузер на http://127.0.0.1:8088. Логи и PID — в `logs/`.
 Остановка: закрыть окно студии (лаунчер погасит движки) или `python launcher.py --stop`.
+
+### 📦 SunoLocal.exe (опционально)
+Не хочешь держать чёрное окно консоли с python — собери один exe с иконкой студии:
+
+```
+build_exe.bat          # = pip install pyinstaller + python build_exe.py
+dist\SunoLocal.exe     # готово
+```
+
+Скопируй `dist\SunoLocal.exe` в корень проекта (рядом со `start_suno.bat`) — он находит модели и движки
+по своей папке. Флаги те же, что у лаунчера: двойной клик = `python launcher.py`,
+`SunoLocal.exe --desktop` = нативное окно, `--check` / `--stop` — проверка и остановка.
 
 ## 🏆 Контрольный прогон (этап 5, приёмка)
 
@@ -132,6 +146,8 @@ YuE2 поёт поверх (cover-режим ABC). Транскрибёр `Sheet
 | `desktop/bridge.py` | HTTP-клиент десктопа к бэкенду |
 | `tests/` | 183 unit-теста (planner, DAW API, аудио-фиксы, вердикт, профили, breather, unfold) |
 | `start_suno.bat` | Точка входа: движок + студия одной командой |
+| `build_exe.py` | Сборка `SunoLocal.exe` через PyInstaller: иконка `assets/icon.ico`, onefile |
+| `assets/icon.png` / `icon.ico` | Иконка студии (окно, панель задач, exe, GitHub) |
 
 Порты: **8087** YuE2 • **8089** ACE-Step • **8088** студия.
 
