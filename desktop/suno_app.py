@@ -168,6 +168,7 @@ class CreatePanel(QWidget):
         self.lyrics.setFixedHeight(110)
         self.abc = QPlainTextEdit()
         self.abc.setPlaceholderText("ABC-партитура (необязательно): X:1, M:4/4, Q:1/4=128...")
+        self.abc.setToolTip("Если партитура короче текста — студия сама разложит её секции повторами до нужной длины")
         self.abc.setFixedHeight(60)
         f.setColumnStretch(0, 0)
         f.setColumnStretch(1, 1)
