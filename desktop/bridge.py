@@ -102,6 +102,9 @@ class StudioClient:
     def envcheck(self, verify_hash=False):
         return self._req("GET", f"/api/envcheck{'?hash=1' if verify_hash else ''}")
 
+    def benchmark(self):
+        return self._req("GET", "/api/benchmark")
+
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
 
