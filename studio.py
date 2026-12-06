@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 import eq as _eq
 import repair as _repair
+import store as _store
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
@@ -312,33 +313,15 @@ def _dump_job_log(job, local_id):
     except Exception:
         pass
 
+def _tracks_db():
+    return os.path.join(OUTPUT_DIR, "tracks.db")
+
 def load_tracks():
-    for path in (DB_FILE, DB_FILE + ".bak"):
-        if not os.path.exists(path):
-            continue
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                return data
-        except Exception:
-            continue
-    return list()
+    """SQLite library (output/tracks.db); legacy tracks.json migrates once."""
+    return _store.load(_tracks_db(), DB_FILE)
 
 def save_tracks(tracks):
-    tmp = DB_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(tracks, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        if os.path.exists(DB_FILE):
-            shutil.copyfile(DB_FILE, DB_FILE + ".bak")
-        os.replace(tmp, DB_FILE)
-    except Exception:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+    _store.save(_tracks_db(), tracks)
 
 import io
 import numpy as np
@@ -891,6 +874,14 @@ async def api_rebuild(body: dict):
     save_tracks(tracks)
     print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, fades={fade_in}/{fade_out}, eq={eq_l:+.1f}/{eq_m:+.1f}/{eq_h:+.1f}, version=v{ver}, {dur}s")
     return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
+
+@app.get("/api/tracks/export")
+async def api_tracks_export():
+    """Full library as downloadable JSON (SQLite stays the source of truth)."""
+    from fastapi.responses import Response
+    body = _store.export_json(_tracks_db(), DB_FILE)
+    return Response(content=body, media_type="application/json",
+                    headers={"Content-Disposition": "attachment; filename=tracks-export.json"})
 
 @app.delete("/api/tracks/{track_id}")
 async def delete_track(track_id: str):
