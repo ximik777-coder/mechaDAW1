@@ -12,15 +12,16 @@ passed in as `app`.
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import (QColor, QLinearGradient, QFont, QPainter, QPen,
+                           QPolygonF)
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QPushButton,
-                               QSlider, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QSlider, QStyle, QStyledItemDelegate,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
-ACCENT = "#f97316"
-VIOLET = "#8b5cf6"
-CLIP_COLORS = ["#f97316", "#8b5cf6", "#22c55e", "#38bdf8", "#eab308", "#ec4899"]
+from theme import ACCENT, VIOLET, clip_color, cover_pair  # noqa: F401
+
 RULER_L = 46
 RULER_H = 16
 
@@ -59,10 +60,9 @@ class TimelineWidget(QWidget):
 
     def paintEvent(self, _ev):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#101013"))
+        p.fillRect(self.rect(), QColor("#0e0e12"))
         if not self.tl or not self.tl.get("chunks"):
-            p.setPen(QColor("#71717a"))
-            p.drawText(self.rect(), Qt.AlignCenter, "Выбери трек — таймлайн появится здесь")
+            self._paint_empty(p)
             return
         dur, x = self._geom()
         bpm = float(self.tl.get("bpm") or 120)
@@ -92,10 +92,11 @@ class TimelineWidget(QWidget):
             x0, x1 = x(c["start"]), x(c["start"] + c["dur"])
             if x1 - x0 < 2:
                 continue
+            base = clip_color(c.get("tag"), k)
             clip = QRectF(x0 + 1, RULER_H + 3, x1 - x0 - 2, h - 14 - RULER_H - 6)
-            col = QColor(CLIP_COLORS[k % len(CLIP_COLORS)])
+            col = QColor(base)
             col.setAlpha(46)
-            p.setPen(QPen(QColor(CLIP_COLORS[k % len(CLIP_COLORS)]), 1))
+            p.setPen(QPen(QColor(base), 1))
             p.setBrush(col)
             p.drawRoundedRect(clip, 4, 4)
 
@@ -111,18 +112,46 @@ class TimelineWidget(QWidget):
                 poly = QPolygonF(top)
                 for pt in reversed(bot):
                     poly.append(pt)
-                p.setBrush(QColor(CLIP_COLORS[k % len(CLIP_COLORS)]))
+                p.setBrush(QColor(base))
                 p.setPen(Qt.NoPen)
                 p.drawPolygon(poly)
 
-            p.setPen(QColor("#fafafa"))
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            p.drawText(QRectF(clip.left() + 4, clip.top() + 2, clip.width() - 6, 12),
-                       Qt.AlignLeft | Qt.AlignTop, c.get("tag", f"Кусок {c.get('chunk')}"))
+            self._paint_marker(p, clip, c.get("tag", f"Кусок {c.get('chunk')}"), base)
 
         cx = x(min(self.pos_s, dur))
         p.setPen(QPen(QColor("#ef4444"), 2))
         p.drawLine(int(cx), RULER_H, int(cx), h - 14)
+
+    def _paint_marker(self, p, clip, text, color):
+        """Section-name chip on the clip, like DAW arrangement markers."""
+        if clip.width() < 30 or not text:
+            return
+        p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+        metrics = p.fontMetrics()
+        tw = min(clip.width() - 8, metrics.horizontalAdvance(text) + 12)
+        chip = QRectF(clip.left() + 4, clip.top() + 3, tw, 14)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawRoundedRect(chip, 5, 5)
+        p.setPen(QColor("#0b0b0e"))
+        p.drawText(chip, Qt.AlignCenter, metrics.elidedText(text, Qt.ElideRight, int(chip.width()) - 8))
+
+    def _paint_empty(self, p):
+        """Idle DAW grid so the arrange area never looks dead."""
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#1a1a20"), 1))
+        step = 64
+        gx = RULER_L
+        while gx < w - 4:
+            p.drawLine(gx, RULER_H, gx, h - 14)
+            gx += step
+        gy = RULER_H
+        while gy < h - 14:
+            p.drawLine(RULER_L, gy, w - 4, gy)
+            gy += 36
+        p.setPen(QColor("#52525b"))
+        p.setFont(QFont("Segoe UI", 9))
+        p.drawText(self.rect(), Qt.AlignCenter, "DAW пуст — сгенерируй трек или выбери его в библиотеке")
 
     def _time_at(self, mx):
         dur, x = self._geom()
@@ -152,6 +181,85 @@ def frange(a, b, step):
         t = a + (i + 1) * step
         i += 1
     return out
+
+
+class TrackDelegate(QStyledItemDelegate):
+    """Spotify-like library row: gradient cover + title + subtitle + heart."""
+
+    def paint(self, painter, option, index):
+        meta = index.data(Qt.UserRole) or {}
+        p = painter
+        p.save()
+        rect = option.rect.adjusted(2, 2, -2, -2)
+        if option.state & QStyle.State_Selected:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#31261a"))
+            p.drawRoundedRect(rect, 8, 8)
+        elif option.state & QStyle.State_MouseOver:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#1d1d23"))
+            p.drawRoundedRect(rect, 8, 8)
+        c1, c2 = cover_pair(meta.get("id", ""))
+        cov = QRectF(rect.left() + 4, rect.top() + 6, rect.height() - 12, rect.height() - 12)
+        grad = QLinearGradient(cov.topLeft(), cov.bottomRight())
+        grad.setColorAt(0.0, QColor(c1))
+        grad.setColorAt(1.0, QColor(c2))
+        p.setPen(QPen(QColor("#27272a"), 1))
+        p.setBrush(grad)
+        p.drawRoundedRect(cov, 6, 6)
+        p.setPen(QColor(255, 255, 255, 210))
+        p.setFont(QFont("Segoe UI Emoji", int(cov.height() * 0.34)))
+        p.drawText(cov, Qt.AlignCenter, "♪")
+        tx = cov.right() + 10
+        title = QRectF(tx, rect.top() + 6, rect.width() - tx - (22 if meta.get("liked") else 8), 18)
+        p.setPen(QColor("#fafafa"))
+        p.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        p.drawText(title, Qt.AlignLeft | Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(str(meta.get("title", "")), Qt.ElideRight, int(title.width())))
+        sub = QRectF(tx, rect.top() + 24, rect.width() - tx - 8, 16)
+        p.setPen(QColor("#71717a"))
+        p.setFont(QFont("Segoe UI", 8))
+        p.drawText(sub, Qt.AlignLeft | Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(str(meta.get("sub", "")), Qt.ElideRight, int(sub.width())))
+        if meta.get("liked"):
+            p.setPen(QColor("#ec4899"))
+            p.setFont(QFont("Segoe UI", 12))
+            p.drawText(QRectF(rect.right() - 22, rect.top() + 8, 18, 18), Qt.AlignCenter, "♥")
+        p.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 52)
+
+
+class SpectrumView(QWidget):
+    """Log-frequency spectrum snapshot of the final master (EQ-display look)."""
+
+    def __init__(self):
+        super().__init__()
+        self.bands = []
+        self.setMinimumHeight(64)
+
+    def set_bands(self, bands):
+        self.bands = list(bands or [])
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#0e0e12"))
+        if not self.bands:
+            p.setPen(QColor("#52525b"))
+            p.drawText(self.rect(), Qt.AlignCenter, "спектр появится после генерации")
+            return
+        n = len(self.bands)
+        bw = (self.width() - 8) / n
+        h = self.height() - 10
+        for i, v in enumerate(self.bands):
+            bh = max(2.0, h * float(v))
+            hue = 0.08 - 0.08 * (i / max(1, n - 1))
+            col = QColor.fromHslF(max(0.02, hue) % 1.0, 0.72, 0.55)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(4 + i * bw + 1, h - bh + 4, max(2.0, bw - 2), bh), 2, 2)
 
 
 class MixerPanel(QWidget):

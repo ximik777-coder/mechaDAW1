@@ -639,6 +639,78 @@ async def api_timeline(track_id: str):
     return {"id": track_id, "bpm": bpm, "beats_per_bar": 4,
             "duration": round(pos, 3), "chunks": out}
 
+@app.get("/api/tracks/{track_id}/spectrum")
+async def api_spectrum(track_id: str):
+    """Log-spaced band magnitudes (0..1) of the final WAV for the EQ display."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
+    bands = await asyncio.to_thread(_spectrum_bands, fpath, 48)
+    return {"id": track_id, "bands": bands}
+
+def _spectrum_bands(fpath, bands=48):
+    out = [0.0] * bands
+    try:
+        data, sr = sf.read(fpath, dtype="float32", always_2d=True)
+    except Exception:
+        return out
+    mono = data.mean(axis=1)
+    step = max(1, len(mono) // (1 << 16))
+    seg = mono[::step][: 1 << 16]
+    if len(seg) < 256:
+        return out
+    spec = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+    freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
+    f_lo, f_hi = 30.0, min(16000.0, sr / 2.0)
+    edges = np.geomspace(f_lo, f_hi, bands + 1)
+    m = 1e-9
+    for i in range(bands):
+        sel = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        if sel.any():
+            m = max(m, float(spec[sel].max()))
+    for i in range(bands):
+        sel = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        v = float(spec[sel].max()) / m if sel.any() else 0.0
+        out[i] = round(max(0.0, min(1.0, (v ** 0.5))), 4)
+    return out
+
+@app.get("/api/tracks/{track_id}/score")
+async def api_score_get(track_id: str):
+    """ABC score text for the desktop score editor (file wins over meta)."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    fpath = os.path.join(OUTPUT_DIR, f"{track_id}-score.abc")
+    if os.path.exists(fpath):
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                return {"id": track_id, "abc": f.read(), "source": "file"}
+        except Exception:
+            pass
+    return {"id": track_id, "abc": t.get("abc", ""), "source": "meta"}
+
+@app.post("/api/tracks/{track_id}/score")
+async def api_score_save(track_id: str, body: dict):
+    """Save an edited ABC score: output/<id>-score.abc + track meta."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        return {"ok": False, "error": "track not found"}
+    abc = str(body.get("abc", ""))
+    if not abc.strip():
+        return {"ok": False, "error": "пустая партитура"}
+    fpath = os.path.join(OUTPUT_DIR, f"{track_id}-score.abc")
+    tmp = fpath + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(abc if abc.endswith("\n") else abc + "\n")
+    os.replace(tmp, fpath)
+    t["abc"] = abc
+    save_tracks(tracks)
+    return {"ok": True, "url": f"/output/{track_id}-score.abc"}
+
 @app.post("/api/rebuild")
 async def api_rebuild(body: dict):
     """Constructor: re-glue existing chunk WAVs in a new order / with drops.
@@ -656,6 +728,14 @@ async def api_rebuild(body: dict):
         gains_raw = {int(k): max(0.0, min(2.0, float(v))) for k, v in (body.get("gains") or {}).items()}
     except Exception:
         gains_raw = {}
+    try:
+        fade_in = max(0.0, min(10.0, float(body.get("fade_in", 0.0))))
+    except Exception:
+        fade_in = 0.0
+    try:
+        fade_out = max(0.0, min(10.0, float(body.get("fade_out", 0.0))))
+    except Exception:
+        fade_out = 0.0
     tracks = load_tracks()
     t = next((x for x in tracks if x["id"] == track_id), None)
     if not t:
@@ -701,6 +781,14 @@ async def api_rebuild(body: dict):
     glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
     glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
     glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+    if fade_in > 0:
+        n_in = min(len(glued), max(1, int(fade_in * sr_ref)))
+        ramp = np.linspace(0.0, 1.0, n_in, dtype=np.float32)[:, None]
+        glued[:n_in] = (glued[:n_in] * ramp).astype(np.float32)
+    if fade_out > 0:
+        n_out = min(len(glued), max(1, int(fade_out * sr_ref)))
+        ramp = np.linspace(1.0, 0.0, n_out, dtype=np.float32)[:, None]
+        glued[-n_out:] = (glued[-n_out:] * ramp).astype(np.float32)
     glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
     ver = int(t.get("version", 0) or 0) + 1
     nname = f"{track_id}-v{ver}.wav"
@@ -714,9 +802,10 @@ async def api_rebuild(body: dict):
     t["filename"] = nname
     t["url"] = f"/output/{nname}"
     t["duration"] = dur
-    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "gains": {str(k): v for k, v in gains_raw.items() if v != 1.0}, "at": time.strftime("%H:%M")}
+    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "gains": {str(k): v for k, v in gains_raw.items() if v != 1.0},
+                    "fade_in": fade_in, "fade_out": fade_out, "at": time.strftime("%H:%M")}
     save_tracks(tracks)
-    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, version=v{ver}, {dur}s")
+    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, fades={fade_in}/{fade_out}, version=v{ver}, {dur}s")
     return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
 
 @app.delete("/api/tracks/{track_id}")
