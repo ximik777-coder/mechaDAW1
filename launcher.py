@@ -17,6 +17,7 @@ Usage:
 import argparse
 import ctypes
 import importlib.util
+import environment_check as _envcheck
 import os
 import shutil
 import signal
@@ -367,6 +368,14 @@ def cmd_check(specs):
     rows, ok = environment_check(specs)
     for st, label, detail in rows:
         print(f"  [{st}] {label:<12} {detail}")
+    try:
+        deep = _envcheck.run_checks()
+        print("  ---- deep diagnostics (environment_check) ----")
+        print(_envcheck.format_report(deep))
+        ok = ok and deep.get("ok", False)
+    except Exception as e:
+        print(f"  [!!] deep diagnostics failed: {e}")
+        ok = False
     print("RESULT:", "READY" if ok else "PROBLEMS FOUND (see [!!] rows)")
     return 0 if ok else 1
 
