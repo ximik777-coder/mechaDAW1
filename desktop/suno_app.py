@@ -689,6 +689,9 @@ class MainWindow(QMainWindow):
         self.proj_btn = QPushButton("📁 Папка проекта")
         self.proj_btn.setObjectName("ghost")
         self.proj_btn.clicked.connect(self.open_project)
+        self.env_btn = QPushButton("🩺 Диагностика")
+        self.env_btn.setObjectName("ghost")
+        self.env_btn.clicked.connect(self.open_envcheck)
         rlay.addWidget(self.i_title)
         rlay.addWidget(self.i_style)
         rlay.addWidget(QLabel("Текст"))
@@ -699,6 +702,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.ab_btn)
         rlay.addWidget(self.score_btn)
         rlay.addWidget(self.proj_btn)
+        rlay.addWidget(self.env_btn)
         rlay.addWidget(self.con, 1)
         rlay.addWidget(self.eff)
         split.addWidget(right)
@@ -1031,6 +1035,21 @@ class MainWindow(QMainWindow):
             self.msg("Папка проекта", f"Проект собран: {len(d.get('files') or [])} файлов\n{path}")
         else:
             QMessageBox.warning(self, "Папка проекта", "Папка проекта не создана")
+
+    def open_envcheck(self):
+        try:
+            d = self.client.envcheck()
+        except Exception as e:
+            QMessageBox.warning(self, "🩺 Диагностика", f"Бэкенд не отвечает: {e}")
+            return
+        icon = {"ok": "✅", "warn": "⚠️", "fail": "❌", "skip": "➖"}
+        parts = []
+        for c in d.get("checks") or []:
+            parts.append(f"{icon.get(c.get('status'), '?')} {c.get('name', '?')}: {c.get('detail', '')}")
+            if c.get("fix"):
+                parts.append(f"     → {c['fix']}")
+        head = "🟢 Окружение в порядке" if d.get("ok") else "🔴 Есть проблемы — чини ❌ строки"
+        QMessageBox.information(self, "🩺 Диагностика окружения", head + "\n\n" + "\n".join(parts))
 
     def open_ab(self):
         t = self._track()
