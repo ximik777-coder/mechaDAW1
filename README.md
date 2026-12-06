@@ -6,6 +6,8 @@ DAW-оболочка на PySide6, супер-режим «Франкенште�
 > Движок YuE2-3B (GGUF, CUDA) → минус и вокал • ACE-Step 1.5 (GGUF, CUDA) → второй движок и гибрид
 > FastAPI-бэкенд (порт 8088) + PySide6 desktop-оболочка с таймлайном, микшером и GPU-дашбордом
 
+![Suno Local Studio — PySide6 DAW-оболочка: таймлайн, микшер, QC, GPU-статус](docs/screenshots/studio.png)
+
 Развитие версии 1.x — архив: [ximik777-coder/suno_local](https://github.com/ximik777-coder/suno_local).
 Полная история изменений — [CHANGELOG.md](CHANGELOG.md). Идеи развития — [docs/ROADMAP.md](docs/ROADMAP.md).
 
