@@ -916,7 +916,10 @@ class MainWindow(QMainWindow):
         if not t:
             return
         self.i_title.setText(t["title"])
-        self.i_style.setText(t["style"] + (f"\nSeed: {t['seed']}" if t.get("seed") else ""))
+        extra = f"\nSeed: {t['seed']}" if t.get("seed") else ""
+        if t.get("key"):
+            extra += f"\nКлюч: {t['key']}"
+        self.i_style.setText(t["style"] + extra)
         self.i_lyr.setPlainText(t.get("lyrics") or "[Instrumental]")
         self.i_qc.clear()
         for q in (t.get("qc") or []):

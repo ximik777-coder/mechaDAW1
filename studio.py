@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 import environment_check as _envcheck
 import eq as _eq
+import keydetect as _keydetect
 import profiles as _profiles
 import songproject as _songproj
 import repair as _repair
@@ -1688,6 +1689,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
         plan_bpm, len(sections), ", ".join(f"{d:.1f}s" for d in sec_durs)))
     minus_name = None
     abc_score = ""
+    minus_key = None
     job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков", "started": time.time()}
     _CURRENT_JOB.append(local_id)
     try:
@@ -1724,6 +1726,13 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 with open(os.path.join(OUTPUT_DIR, minus_name), "wb") as f:
                     f.write(minus)
                 print(f"[Super] ACE minus ready: {m_dur:.1f}s, saved output/{minus_name}")
+                try:
+                    minus_key = await asyncio.to_thread(
+                        _keydetect.detect_key_file, os.path.join(OUTPUT_DIR, minus_name))
+                except Exception:
+                    minus_key = None
+                if minus_key:
+                    print(f"[Super] minus key: {minus_key['name']} (conf {minus_key['confidence']:.2f})")
                 ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: разбор нот минуса (SheetSage2)"
                 try:
                     abc_score = await _yue_transcribe(session, minus)
@@ -1737,6 +1746,11 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     if not ext_codes:
                         print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
             if abc_score:
+                if minus_key:
+                    abc_score, _kch = _keydetect.abc_ensure_key(
+                        abc_score, (minus_key["tonic"], minus_key["mode"]))
+                    if _kch:
+                        print(f"[Super] K: header injected from minus key ({minus_key['name']})")
                 try:
                     with open(os.path.join(OUTPUT_DIR, f"{local_id}-score.abc"), "w", encoding="utf-8") as f:
                         f.write(abc_score.rstrip() + "\n")
@@ -1967,6 +1981,13 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
             if ace_minus_file:
                 chunk_files.insert(1, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
+            if not minus_key:
+                try:
+                    minus_key = _keydetect.detect_key(glued, sr_ref)
+                except Exception:
+                    minus_key = None
+            if minus_key:
+                print(f"[Super] track key: {minus_key['name']}")
             duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
             tracks = load_tracks()
             tracks.insert(0, {
@@ -1987,6 +2008,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 ]),
                 "semantic_tokens": "",
                 "abc": abc_score,
+                "key": minus_key["name"] if minus_key else "",
                 "seed": seed if seed > 0 else "",
                 "qc": qc,
                 "chunks": chunk_files,
@@ -2108,6 +2130,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
                 ]),
                 "semantic_tokens": t.get("semantic_tokens", ""),
                 "abc": t.get("abc", ""),
+                "key": t.get("key", ""),
                 "seed": seed if seed and seed > 0 else t.get("seed", ""),
                 "qc": qc_new,
                 "chunks": chunk_files,
@@ -2189,6 +2212,11 @@ async def _run_job(local_id, title, payload):
                 duration = int(round(sf.info(fpath).duration))
             except Exception:
                 duration = int(payload.get("duration", 270))
+            nkey = None
+            try:
+                nkey = await asyncio.to_thread(_keydetect.detect_key_file, fpath)
+            except Exception:
+                nkey = None
             meta = item["meta"]
             ver = f" (v{idx + 1})" if len(items) > 1 else ""
             tracks.insert(0, {
@@ -2205,6 +2233,7 @@ async def _run_job(local_id, title, payload):
                 "cover": random.choice(grads),
                 "semantic_tokens": meta.get("semantic_tokens", ""),
                 "abc": meta.get("abc", ""),
+                "key": nkey["name"] if nkey else "",
                 "seed": payload.get("seed", ""),
             })
         save_tracks(tracks)
@@ -2602,6 +2631,35 @@ async def api_project_download(track_id: str):
     from fastapi.responses import Response
     return Response(content=data, media_type="application/zip",
                     headers={"Content-Disposition": f"attachment; filename={track_id}-project.zip"})
+
+@app.get("/api/tracks/{track_id}/keycheck")
+async def api_keycheck(track_id: str):
+    """Key detection per chunk + neighbour compatibility (roadmap #5)."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="unknown track")
+
+    def _work():
+        rows = list()
+        for c in t.get("chunks") or []:
+            cfname = os.path.basename(str(c.get("url", "")))
+            if not cfname.endswith(".wav"):
+                continue
+            pth = os.path.join(OUTPUT_DIR, cfname)
+            if not os.path.exists(pth):
+                continue
+            k = _keydetect.detect_key_file(pth)
+            rows.append({"chunk": c.get("chunk"), "key": (k or {}).get("name", "")})
+        for a, b in zip(rows, rows[1:]):
+            ka = _keydetect.parse_key(a["key"])
+            kb = _keydetect.parse_key(b["key"])
+            a["next_ok"] = _keydetect.compatible(ka, kb)
+        return rows
+
+    rows = await asyncio.to_thread(_work)
+    return {"id": track_id, "key": t.get("key", ""), "chunks": rows,
+            "all_ok": all(r.get("next_ok", True) for r in rows)}
 
 @app.get("/api/envcheck")
 async def api_envcheck(hash: int = 0):
