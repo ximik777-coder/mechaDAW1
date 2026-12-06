@@ -1,0 +1,1797 @@
+import asyncio
+import ctypes
+import email
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+import webbrowser
+import threading
+import aiohttp
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+YUE_BASE = "http://127.0.0.1:8087"
+ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
+ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
+VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
+VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
+
+async def _vram_guard(what):
+    """Wait for enough free VRAM before a heavy engine job.
+    Silent pass-through when nvidia-smi is unavailable (no GPU data)."""
+    first = True
+    deadline = time.monotonic() + VRAM_WAIT_S
+    while True:
+        gpu, vram = _nvidia_info()
+        if not vram or vram[1] <= 0:
+            return
+        used, total = vram
+        free = total - used
+        if free >= VRAM_MIN_FREE_MI:
+            if not first:
+                print(f"[VRAM] {what}: {free:.0f} MiB free — go")
+            return
+        if first:
+            print(f"[VRAM] {what}: only {free:.0f}/{total:.0f} MiB free (need {VRAM_MIN_FREE_MI:.0f}), waiting up to {VRAM_WAIT_S:.0f}s...")
+            first = False
+        if time.monotonic() >= deadline:
+            print(f"[VRAM] {what}: still low after {VRAM_WAIT_S:.0f}s — trying anyway")
+            return
+        await asyncio.sleep(2.0)
+
+def _poll_deadline():
+    return time.monotonic() + ENGINE_TIMEOUT_S
+
+def _poll_check(deadline, what):
+    if time.monotonic() > deadline:
+        raise RuntimeError(f"{what}: engine timeout after {ENGINE_TIMEOUT_S:.0f}s (stuck or crashed)")
+OUTPUT_DIR = os.path.abspath("output")
+DB_FILE = os.path.join(OUTPUT_DIR, "tracks.json")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+app = FastAPI(title="Suno Local Studio")
+app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
+templates = Jinja2Templates(directory="templates")
+ACTIVE_JOBS = {}
+_CURRENT_JOB = list()
+_GLOBAL_LOG = list()
+
+class _Tee:
+    def write(self, s):
+        try:
+            sys.__stdout__.write(s)
+            if _CURRENT_JOB and s.strip():
+                job = ACTIVE_JOBS.get(_CURRENT_JOB[-1])
+                if job is not None:
+                    job.setdefault("log", []).append(s.rstrip("\n"))
+                _GLOBAL_LOG.append(f"[{time.strftime('%H:%M:%S')}] {s.rstrip()}")
+                if len(_GLOBAL_LOG) > 4000:
+                    del _GLOBAL_LOG[:2000]
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self):
+        try:
+            sys.__stdout__.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        try:
+            return sys.__stdout__.isatty()
+        except Exception:
+            return False
+
+    @property
+    def encoding(self):
+        return getattr(sys.__stdout__, "encoding", "utf-8")
+
+sys.stdout = _Tee()
+
+def _dump_job_log(job, local_id):
+    try:
+        lines = job.get("log") or []
+        path = os.path.join(OUTPUT_DIR, f"log_{local_id}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"Suno Local Studio — журнал задачи {local_id}\n")
+            f.write(f"Название: {job.get('title', '')}\nСтиль: {job.get('style', '')}\n")
+            f.write(f"Записан: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("=" * 60 + "\n")
+            f.write(("\n".join(lines) or "(вывод пуст)") + "\n")
+        with open(os.path.join(OUTPUT_DIR, "studio_log.txt"), "a", encoding="utf-8") as f:
+            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} | задача {local_id} | {job.get('title', '')} =====\n")
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+def load_tracks():
+    for path in (DB_FILE, DB_FILE + ".bak"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            continue
+    return list()
+
+def save_tracks(tracks):
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(tracks, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        if os.path.exists(DB_FILE):
+            shutil.copyfile(DB_FILE, DB_FILE + ".bak")
+        os.replace(tmp, DB_FILE)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+import io
+import numpy as np
+import soundfile as sf
+
+
+import re
+
+def smart_estimate_duration(lyrics: str, style: str, user_dur: float, floor: float = 60.0, cap: float = 300.0, base: float = 11.0) -> float:
+    if not lyrics or lyrics.strip() == "[Instrumental]":
+        return user_dur
+    vowels = len(re.findall(r"[аеёиоуыэюяaeiouy]", lyrics.lower()))
+    bpm_match = re.search(r"(\d{2,3})\s*bpm", style.lower())
+    bpm = int(bpm_match.group(1)) if bpm_match else 92
+    tempo_factor = min(1.35, max(0.8, 128.0 / max(65, min(160, bpm))))
+    est = (base + vowels * 0.5) * tempo_factor
+    return float(max(floor, min(est, cap)))
+
+def soft_limit(data, threshold=0.92, ceiling=0.99):
+    out = data.copy()
+    absd = np.abs(out)
+    over = absd > threshold
+    if np.any(over):
+        sign = np.sign(out[over])
+        exc = absd[over] - threshold
+        out[over] = sign * (threshold + (ceiling - threshold) * (1.0 - np.exp(-exc / max(1e-6, ceiling - threshold))))
+    return np.clip(out, -1.0, 1.0)
+
+def _moving_average(x, win):
+    if win <= 1 or len(x) <= win:
+        return x.astype(np.float64).copy()
+    c = np.cumsum(np.insert(x.astype(np.float64), 0, 0.0))
+    ma = (c[win:] - c[:-win]) / win
+    pad_l = win // 2
+    pad_r = len(x) - len(ma) - pad_l
+    return np.concatenate([np.full(pad_l, ma[0]), ma, np.full(pad_r, ma[-1])])
+
+def trim_parasitic_tail(data, sr):
+    if data.ndim == 1:
+        data = data[:, None]
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    win = int(0.5 * sr)
+    n = len(data)
+    if n < win * 4:
+        return data
+    r = _moving_average(rms, win)
+    peak = float(r.max())
+    if peak <= 1e-6:
+        return data
+    tail_zone = int(0.7 * n)
+    if float(np.mean(r[n - int(0.5 * sr):])) < 0.25 * peak:
+        return data
+    j = n - 1
+    while j > tail_zone and r[j] > 0.3 * peak:
+        j -= 1
+    loud_start = j + 1
+    loud_len = (n - loud_start) / sr
+    look = int(4.0 * sr)
+    pre = r[max(tail_zone, loud_start - look):loud_start]
+    gap_ok = len(pre) > 0 and float(np.mean(pre)) < 0.3 * peak
+    if gap_ok and 3.0 <= loud_len <= 30.0:
+        fade_len = min(int(2.5 * sr), n - loud_start)
+        out = data[:loud_start + fade_len].copy()
+        out[loud_start:loud_start + fade_len] *= np.linspace(1.0, 0.0, fade_len)[:, None]
+        print(f"[Postprocess] trimmed parasitic tail: {loud_len:.1f}s after quiet gap")
+        return out
+    return data
+
+def _trim_fade_tail(data, sr, keep=0.35, min_tail=1.5):
+    if data.ndim == 1:
+        data = data[:, None]
+    rms = np.sqrt(np.mean(data**2, axis=1))
+    win = int(0.5 * sr)
+    n = len(data)
+    if n < win * 4:
+        return data
+    r = _moving_average(rms, win)
+    peak = float(r.max())
+    if peak <= 1e-6:
+        return data
+    idx = np.where(r >= keep * peak)[0]
+    if not len(idx):
+        return data
+    cut = int(idx[-1]) + 1
+    if cut >= n or n - cut < int(min_tail * sr):
+        return data
+    print(f"[Super] trimmed fade tail before tokenize: {(n - cut) / sr:.1f}s")
+    return data[:cut]
+
+def de_ess(data, sr, lo=5000.0, hi=9000.0, strength=0.5, max_db=-8.0):
+    n_fft = 2048
+    hop = n_fft // 2
+    if len(data) < n_fft * 2:
+        return data
+    win = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    band = (freqs >= lo) & (freqs <= hi)
+    pad = n_fft // 2
+    g_floor = 10.0 ** (max_db / 20.0)
+    eps = 1e-10
+    out = np.zeros_like(data)
+    for ch in range(data.shape[1]):
+        x = np.pad(data[:, ch], (pad, pad))
+        n_frames = 1 + (len(x) - n_fft) // hop
+        idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
+        frames = x[idx] * win
+        S = np.fft.rfft(frames, axis=1)
+        mag = np.abs(S)
+        e_band = (mag[:, band] ** 2).sum(axis=1)
+        e_tot = (mag ** 2).sum(axis=1) + eps
+        ratio = e_band / e_tot
+        base = float(np.median(ratio)) + eps
+        hi_t = max(0.12, base * 4.0)
+        excess = np.clip((ratio - hi_t) / (hi_t * 2.0 + eps), 0.0, 1.0)
+        g = 1.0 - strength * excess * (1.0 - g_floor)
+        g = np.convolve(g, np.ones(9) / 9.0, mode="same")
+        S[:, band] *= g[:, None]
+        frames_r = np.fft.irfft(S, n_fft, axis=1)
+        y = np.zeros(len(x))
+        wsum = np.zeros(len(x))
+        w2 = win ** 2
+        for i in range(n_frames):
+            s = i * hop
+            y[s:s + n_fft] += frames_r[i] * win
+            wsum[s:s + n_fft] += w2
+        out[:, ch] = (y / np.maximum(wsum, eps))[pad:pad + len(data[:, ch])]
+    return out
+
+def _parse_bpm(style: str = "", abc: str = "") -> float:
+    m = re.search(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", abc or "")
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*bpm", style or "", re.I)
+    try:
+        v = float(m.group(1))
+        if 30.0 <= v <= 300.0:
+            return v
+    except Exception:
+        pass
+    return 120.0
+
+def _snap_beat(pos: int, sr: int, bpm: float, div: int = 2) -> int:
+    step = int(round(60.0 / max(30.0, bpm) / div * sr))
+    if step <= 0:
+        return pos
+    return int(round(pos / step)) * step
+
+def _binding_window(avail_s: float) -> float:
+    return max(2.0, min(8.0, avail_s - 2.5))
+
+def smooth_seams(data, sr, bpm: float = 120.0, positions=None):
+    """Blend ONLY at explicit seam positions (sample indices).
+    Full-track RMS scanning removed: loudness jumps are usually musical
+    accents (kicks, chorus entries), not seams. Real seams are chunk
+    boundaries handled by glue_chunks crossfades."""
+    if not positions:
+        return 0
+    n = len(data)
+    w = int(0.15 * sr)
+    done, last = 0, -(10 ** 9)
+    for pos in sorted(int(p) for p in positions):
+        j = _snap_beat(pos, sr, bpm, div=2)
+        if j - w < 0 or j + w > n:
+            continue
+        if j - last < 2 * w:
+            continue
+        last = j
+        seg_prev = data[j - w:j]
+        seg_next = data[j:j + w]
+        t = np.linspace(0.0, 1.0, w)[:, None]
+        data[j:j + w] = seg_next * np.sin(t * np.pi / 2) + seg_prev * np.cos(t * np.pi / 2)
+        done += 1
+    return done
+
+def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
+    try:
+        if audio_bytes[:4] == b"RIFF" and len(audio_bytes) > 44:
+            import struct
+            b = bytearray(audio_bytes)
+            struct.pack_into("<I", b, 4, len(b) - 8)
+            pos = b.find(b"data")
+            if pos != -1 and pos + 8 <= len(b):
+                struct.pack_into("<I", b, pos + 4, len(b) - pos - 8)
+            audio_bytes = bytes(b)
+        data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+        data = trim_parasitic_tail(data, sr)
+        n_seams = 0  # full-track seam scan disabled: RMS jumps are musical accents, not seams
+        rms = np.sqrt(np.mean(data**2, axis=1))
+        step = int(0.5 * sr)
+        scan_interval = int(5.0 * sr)
+        for i in range(scan_interval, len(data) - int(2.2 * sr), scan_interval):
+            prev_e = np.mean(rms[i - step:i])
+            curr_e = np.mean(rms[i + int(0.15 * sr):i + step + int(0.15 * sr)])
+            if prev_e > 0.06 and curr_e < prev_e * 0.35:
+                tail_len = int(2.0 * sr)
+                pre = data[i - int(0.45 * sr):i]
+                pp = np.concatenate([pre, pre[::-1]], axis=0)
+                tail = np.tile(pp, (int(tail_len / len(pp)) + 1, 1))[:tail_len]
+                k = np.ones(10) / 10.0
+                for ch in range(data.shape[1]):
+                    tail[:, ch] = np.convolve(tail[:, ch], k, mode="same")
+                env = np.exp(-np.linspace(0, 4.8, tail_len))[:, None]
+                data[i:i + tail_len] = data[i:i + tail_len] + tail * env * 0.48
+
+        fade_len = min(int(3.5 * sr), len(data) // 4)
+        if fade_len > 0:
+            data[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)[:, None]
+
+        data = soft_limit(de_ess(data, sr))
+        if n_seams:
+            print(f"[Postprocess] smoothed seams: {n_seams}")
+
+        buf = io.BytesIO()
+        if ext == "wav":
+            sf.write(buf, data, sr, format="WAV", subtype="FLOAT")
+        else:
+            sf.write(buf, data, sr, format="FLAC", subtype="PCM_24")
+            ext = "flac"
+        return buf.getvalue(), ext
+    except Exception as e:
+        print(f"[Postprocess warn] {e} | ext={ext}, {len(audio_bytes)} bytes, head={audio_bytes[:12]!r}")
+        return audio_bytes, ext
+
+def _sniff_audio(p: bytes) -> bool:
+    if p[:4] in (b"RIFF", b"RF64", b"fLaC", b"OggS", b"FORM"):
+        return True
+    if p[:3] == b"ID3":
+        return True
+    return len(p) > 2 and p[0] == 0xFF and (p[1] & 0xE0) == 0xE0
+
+def parse_multipart(raw_bytes, content_type):
+    msg_bytes = b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + raw_bytes
+    msg = email.message_from_bytes(msg_bytes)
+    results = list()
+    meta = {}
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        payload = part.get_payload(decode=True)
+        if ctype == "application/json" and payload:
+            try:
+                meta = json.loads(payload.decode("utf-8"))
+            except Exception:
+                meta = {}
+        elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
+            if not _sniff_audio(payload):
+                print(f"[Parse warn] skipped non-audio part: ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
+                continue
+            ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
+            results.append({"meta": meta, "audio": payload, "ext": ext})
+            meta = {}
+    return results
+
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
+    return templates.TemplateResponse(request=request, name="create.html", context={})
+
+@app.get("/api/health")
+async def check_health():
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{YUE_BASE}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    return {"status": "online", "gpu": "NVIDIA RTX 3050 CUDA"}
+    except Exception:
+        pass
+    return {"status": "offline", "gpu": "Сервер движка не отвечает"}
+
+@app.get("/api/tracks")
+async def api_tracks():
+    now = time.time()
+    for k in [k for k, v in ACTIVE_JOBS.items() if v.get("failed_at") and now - v["failed_at"] > 900]:
+        ACTIVE_JOBS.pop(k, None)
+    return {"tracks": load_tracks(), "active_jobs": list(ACTIVE_JOBS.values())}
+
+@app.post("/api/tracks/{track_id}/like")
+async def toggle_like(track_id: str):
+    tracks = load_tracks()
+    for t in tracks:
+        if t["id"] == track_id:
+            t["liked"] = not t.get("liked", False)
+            break
+    save_tracks(tracks)
+    return {"ok": True}
+
+@app.post("/api/rebuild")
+async def api_rebuild(body: dict):
+    """Constructor: re-glue existing chunk WAVs in a new order / with drops.
+    Old final WAV stays on disk as a backup; a versioned -vN.wav is created."""
+    track_id = str(body.get("track_id", ""))
+    try:
+        order = [int(x) for x in (body.get("order") or [])]
+    except Exception:
+        order = list()
+    try:
+        drop = {int(x) for x in (body.get("drop") or [])}
+    except Exception:
+        drop = set()
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        return {"ok": False, "error": "track not found"}
+    by_no = {int(c["chunk"]): c for c in (t.get("chunks") or []) if str(c.get("chunk", "")).lstrip("-").isdigit()}
+    if not by_no:
+        return {"ok": False, "error": "\u0443 \u0442\u0440\u0435\u043a\u0430 \u043d\u0435\u0442 \u043a\u0443\u0441\u043a\u043e\u0432 \u0434\u043b\u044f \u0441\u0431\u043e\u0440\u043a\u0438"}
+    no_drop = sorted(n for n in by_no if n not in drop)
+    if not no_drop:
+        return {"ok": False, "error": "\u043d\u0435\u043b\u044c\u0437\u044f \u0438\u0441\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0432\u0441\u0435 \u043a\u0443\u0441\u043a\u0438"}
+    if order:
+        seq = [n for n in order if n in by_no and n not in drop]
+        seq += [n for n in no_drop if n not in seq]  # keep missed ones at the end
+    else:
+        seq = no_drop
+    buffers, sr_ref = None, None
+    loaded = list()
+    for n in seq:
+        fname = os.path.basename(str(by_no[n].get("url", "")))
+        fpath = os.path.join(OUTPUT_DIR, fname)
+        if not fname or not os.path.exists(fpath):
+            print(f"[Rebuild] chunk {n} file missing: {fpath}")
+            continue
+        data, sr = sf.read(fpath, always_2d=True)
+        loaded.append((n, data))
+        if sr_ref is None:
+            sr_ref = sr
+    if len(loaded) < 1:
+        return {"ok": False, "error": "\u0444\u0430\u0439\u043b\u044b \u043a\u0443\u0441\u043a\u043e\u0432 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u044b"}
+    seq = [n for n, _ in loaded]
+    bufs = list()
+    for n, data in loaded:
+        if sr != sr_ref:
+            data, sr = _fit_sample_rate(data, sr, sr_ref)
+        bufs.append(data.astype(np.float32))
+    abc = t.get("abc", "")
+    bpm = _parse_bpm(t.get("style", ""), abc)
+    xf = 0.6 if abc else 0.4
+    glued = await asyncio.to_thread(glue_chunks, bufs, sr_ref, xf, bpm)
+    glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+    glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+    glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+    glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+    ver = int(t.get("version", 0) or 0) + 1
+    nname = f"{track_id}-v{ver}.wav"
+    while os.path.exists(os.path.join(OUTPUT_DIR, nname)):
+        ver += 1
+        nname = f"{track_id}-v{ver}.wav"
+    with open(os.path.join(OUTPUT_DIR, nname), "wb") as f:
+        sf.write(f, glued, sr_ref, format="WAV", subtype="FLOAT")
+    dur = int(round(sf.info(os.path.join(OUTPUT_DIR, nname)).duration))
+    t["version"] = ver
+    t["filename"] = nname
+    t["url"] = f"/output/{nname}"
+    t["duration"] = dur
+    t["rebuild"] = {"order": seq, "dropped": sorted(drop), "at": time.strftime("%H:%M")}
+    save_tracks(tracks)
+    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, version=v{ver}, {dur}s")
+    return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
+
+@app.delete("/api/tracks/{track_id}")
+async def delete_track(track_id: str):
+    tracks = load_tracks()
+    kept = list()
+    for t in tracks:
+        if t["id"] == track_id:
+            fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+        else:
+            kept.append(t)
+    save_tracks(kept)
+    return {"ok": True}
+
+@app.delete("/api/tracks")
+async def clear_tracks():
+    tracks = load_tracks()
+    for t in tracks:
+        fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+    save_tracks(list())
+    return {"ok": True}
+
+@app.post("/api/tokenize")
+async def tokenize_audio(file: UploadFile = File(...)):
+    data = await file.read()
+    form = aiohttp.FormData()
+    form.add_field("audio", data, filename=file.filename or "audio.mp3", content_type=file.content_type or "audio/mpeg")
+    async with aiohttp.ClientSession() as session:
+        async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
+            if resp.status != 200:
+                raise HTTPException(status_code=400, detail=await resp.text())
+            job = await resp.json()
+            job_id = job["id"]
+        dl = _poll_deadline()
+        while True:
+            _poll_check(dl, "tokenize")
+            await asyncio.sleep(0.5)
+            async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
+                st = await st_resp.json()
+                if st.get("status") == "done":
+                    break
+                if st.get("status") in ("failed", "cancelled"):
+                    raise HTTPException(status_code=500, detail="Ошибка токенизации")
+        async with session.get(f"{YUE_BASE}/job?id={job_id}&result=1") as res_resp:
+            raw = await res_resp.read()
+            ctype = res_resp.headers.get("Content-Type", "")
+            msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+            for part in msg.walk():
+                if part.get_content_type() == "application/json":
+                    payload = json.loads(part.get_payload(decode=True).decode("utf-8"))
+                    return {"codes": payload.get("codes", "")}
+    return {"codes": ""}
+
+_BAD_SECTION_RE = re.compile(r"instrumental|solo|hook|гитар|инструментал|проигрыш", re.I)
+
+_TAG_RU_EN = {
+    "интро": "Intro",
+    "куплет": "Verse",
+    "припев": "Chorus",
+    "пре-припев": "Pre-Chorus",
+    "предприпев": "Pre-Chorus",
+    "бридж": "Bridge",
+    "финал": "Final Chorus",
+    "аутро": "Outro",
+    "проигрыш": "Interlude",
+    "инструментал": "Instrumental",
+    "конец": "End",
+    "затухание": "Fade Out",
+}
+
+_STYLE_GENRE = [
+    (r"киберпанк|cyberpunk", "dark cyberpunk industrial rock"),
+    (r"метал|metal", "heavy metal"),
+    (r"панк|punk", "punk rock"),
+    (r"фолк|folk", "folk"),
+    (r"рэп|\bреп\b|rap", "rap-rock"),
+    (r"электрон|синт|electro|synth", "synthwave electronic"),
+    (r"джаз|jazz", "jazz"),
+    (r"баллад|ballad", "cinematic ballad"),
+    (r"поп|pop", "melodic pop"),
+    (r"рок|rock", "rock"),
+]
+_STYLE_VOICE = [
+    (r"девушк|женск|женщин|female|girl", "expressive husky female vocals in Russian"),
+    (r"мужск|мужчин|мужской|male", "warm male vocals in Russian"),
+]
+_STYLE_QUALITY = "tight groove, wide stereo image, crisp studio master, zero background clicks"
+
+def _expand_style(style: str) -> str:
+    s = (style or "").strip()
+    if not s:
+        return f"melodic pop, expressive husky female vocals in Russian, 120 BPM steady pulse, {_STYLE_QUALITY}"
+    if len(s) > 120 or (re.search(r"\d+\s*bpm", s, re.I) and re.search(r"vocals?|вокал", s, re.I)):
+        return s
+    low = s.lower()
+    genre = next((repl for pat, repl in _STYLE_GENRE if re.search(pat, low)), "cinematic rock")
+    voice = next((repl for pat, repl in _STYLE_VOICE if re.search(pat, low)), "expressive husky female vocals in Russian")
+    tempo = "128 BPM driving pulse" if re.search(r"киберпанк|cyberpunk|электрон|синт|synth|рок|rock|панк|punk|метал|metal|рэп|rap", low) else "120 BPM steady pulse"
+    return f"{genre}, {voice}, {tempo}, warm mid-range, {_STYLE_QUALITY}"
+
+def _norm_tag(tag: str) -> str:
+    t = tag.split(":", 1)[0].strip()
+    low = t.lower()
+    if low in _TAG_RU_EN:
+        return _TAG_RU_EN[low]
+    parts = low.split(None, 1)
+    if len(parts) == 2 and parts[0] in _TAG_RU_EN and any(c.isdigit() for c in parts[1]):
+        return f"{_TAG_RU_EN[parts[0]]} {parts[1].strip()}"
+    return t
+
+def _split_sections(lyrics: str, max_secs: int = 12):
+    sections, cur_tag, cur = list(), None, list()
+    for ln in lyrics.strip().splitlines():
+        m = re.match(r"^\s*\[(.+?)\]\s*$", ln)
+        if m:
+            if cur and "\n".join(cur).strip():
+                sections.append((cur_tag or "Verse", "\n".join(cur).strip()))
+            cur_tag, cur = _norm_tag(m.group(1)), list()
+        else:
+            cur.append(ln)
+    if cur and "\n".join(cur).strip():
+        sections.append((cur_tag or "Verse", "\n".join(cur).strip()))
+    if len(sections) < 2:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", lyrics.strip()) if p.strip()]
+        if len(paras) > 1:
+            sections = _auto_tag_stanzas(paras)
+    if len(sections) == 1:
+        text = sections[0][1]
+        sents = re.split(r"(?<=[.!?…])\s+", text)
+        if len(sents) < 2:
+            words = text.split()
+            sents = [" ".join(words[i:i + 12]) for i in range(0, len(words), 12)]
+        groups, cur2, cnt = list(), list(), 0
+        for s in sents:
+            cur2.append(s)
+            cnt += len(s.split())
+            if cnt >= 40:
+                groups.append(" ".join(cur2))
+                cur2, cnt = list(), 0
+        if cur2:
+            if groups and cnt < 12:
+                groups[-1] += " " + " ".join(cur2)
+            else:
+                groups.append(" ".join(cur2))
+        if len(groups) > 1:
+            sections = [("Verse", g) for g in groups]
+    sections = [s for s in sections if not (_BAD_SECTION_RE.search(s[0]) and len(s[1].split()) < 12)]
+    return sections[:max_secs]
+
+def _auto_tag_stanzas(paras):
+    def norm_lines(p):
+        return [re.sub(r"[^a-zа-яё0-9 ]", "", ln.strip().lower()) for ln in p.splitlines() if ln.strip()]
+    seqs = [norm_lines(p) for p in paras]
+    chorus_ids = set()
+    for i in range(len(paras)):
+        for j in range(i + 1, len(paras)):
+            n = min(3, len(seqs[i]), len(seqs[j]))
+            if n >= 3 and seqs[i][:n] == seqs[j][:n]:
+                chorus_ids.update((i, j))
+    out, verse_no = list(), 0
+    for i, p in enumerate(paras):
+        lines = [ln for ln in p.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if len(lines) <= 2 and len(p.split()) <= 8 and _BAD_SECTION_RE.search(p):
+            continue
+        if i in chorus_ids:
+            if i == len(paras) - 1 and len(lines) > 4:
+                def _cpl(a, b):
+                    n = 0
+                    for x, y in zip(a, b):
+                        if x != y:
+                            break
+                        n += 1
+                    return n
+                cp = max((_cpl(seqs[i], seqs[j]) for j in chorus_ids if j != i), default=0)
+                tail = lines[cp:]
+                if cp >= 3 and 0 < len(tail) <= 3:
+                    out.append(("Chorus", "\n".join(lines[:cp])))
+                    out.append(("Outro", "\n".join(tail)))
+                    continue
+            out.append(("Chorus", p))
+        elif i == 0 and len(lines) <= 3:
+            out.append(("Intro", p))
+        elif i == len(paras) - 1 and len(lines) <= 3:
+            out.append(("Outro", p))
+        else:
+            verse_no += 1
+            out.append((f"Verse {verse_no}", p))
+    return out
+
+def _rms_env(data, sr, win_s: float):
+    w = max(1, int(win_s * sr))
+    n = len(data) // w
+    if n < 1:
+        return np.zeros(1)
+    return np.sqrt(np.mean(np.mean(data[:n * w] ** 2, axis=1).reshape(n, w), axis=1))
+
+def _fade_out_pos(b, sr, ov):
+    search = min(int(1.2 * sr), max(len(b) - ov, 1))
+    tail = b[len(b) - search:]
+    env = _rms_env(tail, sr, 0.1)
+    k = int(np.argmin(env)) if len(env) else 0
+    pos = len(b) - search + int(k * search / max(1, len(env)))
+    return max(0, min(pos, len(b) - ov))
+
+def _fade_in_pos(b, sr, ov):
+    search = min(int(1.2 * sr), max(len(b) - ov, 1))
+    head = b[:search]
+    env = _rms_env(head, sr, 0.1)
+    if len(env) < 2:
+        return 0
+    onset = int((int(np.argmax(np.diff(env))) + 1) * search / len(env))
+    return max(0, min(onset - ov, len(b) - ov))
+
+def _chunk_is_dead(data, sr) -> bool:
+    env = _rms_env(data, sr, 0.5)
+    if len(env) < 4:
+        return False
+    if float(np.max(env)) < 0.02:
+        return True
+    if float(np.mean(env < 0.015)) > 0.55 and float(np.mean(env > 0.05)) < 0.1:
+        return True
+    if float(np.mean(np.abs(data) > 0.99)) > 0.08:
+        return True
+    tail = data[-int(0.3 * sr):]
+    tail_rms = float(np.sqrt(np.mean(tail**2)))
+    return tail_rms > 0.6 * float(np.max(env))
+
+def _trim_loop_tail(data, sr):
+    env = _rms_env(data, sr, 0.1)
+    n = len(env)
+    tail_len = min(n, 200)
+    seg = env[-tail_len:]
+    if n < 100:
+        return data
+    best_p, best_c = 0, 0.0
+    for p in range(20, 80):
+        a, b = seg[p:], seg[:-p]
+        if len(a) < 50:
+            break
+        c = float(np.corrcoef(a, b)[0, 1])
+        if c > best_c:
+            best_p, best_c = p, c
+    if best_c > 0.9:
+        best_p = min(p for p in range(20, 80) if p <= len(seg) - 50 and float(np.corrcoef(seg[p:], seg[:-p])[0, 1]) >= best_c - 0.02)
+        cut = len(data) - best_p * int(0.1 * sr) * 2
+        if cut > len(data) * 0.5:
+            print(f"[Postprocess] loop tail detected (period {best_p * 0.1:.1f}s, corr {best_c:.2f}): trimmed {(len(data) - cut) / sr:.1f}s")
+            return data[:cut]
+    return data
+
+def _final_fade(data, sr, dur=2.0):
+    n = int(dur * sr)
+    if len(data) <= n:
+        return data
+    out = data.copy()
+    out[-n:] *= np.linspace(1.0, 0.0, n)[:, None]
+    return out
+
+def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
+    if data.ndim == 1:
+        data = data[:, None]
+    mono = data.mean(axis=1)
+    win = max(1, int(win_s * sr))
+    n = len(mono) // win
+    if n < 10:
+        return data
+    env = np.sqrt((mono[:n * win].reshape(n, win) ** 2).mean(axis=1))
+    thr = max(rel * float(np.percentile(env, 95)), 1e-4)
+    quiet = env < thr
+    cuts = list()
+    i = 0
+    while i < n:
+        if quiet[i]:
+            j = i
+            while j < n and quiet[j]:
+                j += 1
+            run = (j - i) * win
+            if run > max_gap * sr:
+                cut = int(run - max_gap * sr)
+                start = i * win + int(max_gap * sr) // 2
+                cuts.append((start, start + cut))
+            i = j
+        else:
+            i += 1
+    edge = max(1, int(0.02 * sr))
+    xf = max(1, int(0.01 * sr))
+    cuts = [(a, b) for a, b in cuts if b > a + 2 * edge and b < len(data)]
+    if not cuts:
+        return data
+    segs, junctions, prev, pos = list(), list(), 0, 0
+    for a, b in cuts:
+        a2 = min(max(a, edge), len(data) - edge)
+        b2 = min(len(data), max(a2 + edge, b))
+        left = data[prev:a2]
+        segs.append(left)
+        pos += len(left)
+        junctions.append(pos)
+        prev = b2
+    segs.append(data[prev:])
+    glued = np.concatenate(segs, axis=0)
+    for p in junctions:
+        fo = min(xf, p)
+        if fo > 0:
+            glued[p - fo:p] *= np.linspace(1.0, 0.0, fo)[:, None]
+        fi = min(xf, len(glued) - p)
+        if fi > 0:
+            glued[p:p + fi] *= np.linspace(0.0, 1.0, fi)[:, None]
+    print(f"[Postprocess] silence gaps compressed: {len(cuts)} splice(s), {int(sum(b - a for a, b in cuts) / sr)}s removed, fade-joined")
+    return glued
+
+def _split_long_sections(sections, style, max_lines=4):
+    out = list()
+    for tag, text in sections:
+        lines = [l for l in text.splitlines() if l.strip()]
+        dur = smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0)
+        if len(lines) <= max_lines or dur <= 30.0:
+            out.append((tag, text))
+            continue
+        parts = [lines[i:i + max_lines] for i in range(0, len(lines), max_lines)]
+        for j, p in enumerate(parts):
+            out.append((f"{tag} {j + 1}/{len(parts)}", "\n".join(p)))
+    return out
+
+def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
+    nch = max(b.shape[1] for b in buffers)
+    base = max(1, int(xf * sr))
+    min_b = min(len(b) for b in buffers)
+    ov = max(1, min(base, min_b))
+    # adaptive: longer crossfade when boundary contrast is high (loud<->quiet)
+    try:
+        ratio_max = 1.0
+        for k in range(len(buffers) - 1):
+            tail = buffers[k][-base:]
+            head = buffers[k + 1][:base]
+            e1 = float(np.sqrt(np.mean(tail.astype(np.float64) ** 2)) + 1e-9)
+            e2 = float(np.sqrt(np.mean(head.astype(np.float64) ** 2)) + 1e-9)
+            ratio_max = max(ratio_max, max(e1, e2) / min(e1, e2))
+        scale = min(2.0, 0.75 + 0.25 * ratio_max)
+        ov = max(1, min(int(0.9 * sr), min_b, int(base * scale)))
+    except Exception:
+        pass
+    pieces = list()
+    for b in buffers:
+        if b.shape[1] < nch:
+            b = np.concatenate([b, np.repeat(b[:, -1:], nch - b.shape[1], axis=1)], axis=1)
+        pieces.append(b.astype(np.float64))
+    fo = [_snap_beat(_fade_out_pos(pieces[k], sr, ov), sr, bpm, div=2) for k in range(len(pieces) - 1)]
+    fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
+    fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]
+    total = max(1, sum(fo[k] - fi[k] for k in range(len(pieces) - 1)) + len(pieces[-1]))
+    out = np.zeros((total, nch))
+    pos = 0
+    for k, b in enumerate(pieces):
+        L = len(b)
+        w = np.ones((L, 1))
+        if k < len(pieces) - 1:
+            w[fo[k]:] = 0.0
+            w[fo[k]:fo[k] + ov] = np.cos(np.linspace(0.0, np.pi / 2, ov))[:, None]
+        if k > 0:
+            w[:fi[k - 1]] = 0.0
+            w[fi[k - 1]:fi[k - 1] + ov] = np.sin(np.linspace(0.0, np.pi / 2, ov))[:, None]
+        out[pos:pos + L] += b * w
+        if k < len(pieces) - 1:
+            pos += fo[k] - fi[k]
+    return out
+
+def _fit_sample_rate(data, sr, target_sr):
+    if sr == target_sr:
+        return data, sr
+    n = int(len(data) * target_sr / sr)
+    idx = np.linspace(0.0, len(data) - 1, n)
+    cols = [np.interp(idx, np.arange(len(data)), data[:, c]) for c in range(data.shape[1])]
+    return np.stack(cols, axis=1), target_sr
+
+async def _yue_synth(session, payload):
+    await _vram_guard("yue synth")
+    async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"synth failed: {resp.status}")
+        yue_id = (await resp.json())["id"]
+    dl = _poll_deadline()
+    while True:
+        _poll_check(dl, "synth")
+        await asyncio.sleep(0.5)
+        async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("engine job failed")
+    async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
+    items = [i for i in items if i["ext"] == "wav"] or items[:1]
+    if not items:
+        raise RuntimeError("engine returned no audio")
+    return items[0]["audio"]
+
+async def _yue_tokenize(session, audio_bytes) -> str:
+    try:
+        form = aiohttp.FormData()
+        form.add_field("audio", audio_bytes, filename="ref.wav", content_type="audio/wav")
+        async with session.post(f"{YUE_BASE}/tokenize", data=form) as resp:
+            if resp.status != 200:
+                print(f"[!!] tokenize: HTTP {resp.status} from /tokenize (no tokenizer route? check the --tokenizer flag on yue-server)")
+                return ""
+            jid = (await resp.json())["id"]
+        dl = _poll_deadline()
+        while True:
+            _poll_check(dl, "tokenize")
+            await asyncio.sleep(0.5)
+            async with session.get(f"{YUE_BASE}/job?id={jid}") as st_resp:
+                st = await st_resp.json()
+                if st.get("status") == "done":
+                    break
+                if st.get("status") in ("failed", "cancelled"):
+                    print("[!!] tokenize job FAILED in engine - binding will be OFF (vocals float, genre drifts)")
+                    print("     Top cause: models/MERT-v2-FullSong-Q8_0.gguf missing - the tokenizer GGUF expects it beside it.")
+                    print("     Check the yue-server console for '[Tokenizer] FATAL: ... expects ... beside it', then re-run download_all.py")
+                    return ""
+        async with session.get(f"{YUE_BASE}/job?id={jid}&result=1") as res_resp:
+            raw = await res_resp.read()
+            ctype = res_resp.headers.get("Content-Type", "")
+        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+        for part in msg.walk():
+            if part.get_content_type() == "application/json":
+                codes = json.loads(part.get_payload(decode=True).decode("utf-8")).get("codes", "")
+                if codes:
+                    print(f"[Super] tokenize: {len([x for x in codes.split(',') if x.strip()])} codes")
+                else:
+                    print("[!!] tokenize: engine returned empty codes")
+                return codes
+        print(f"[!!] tokenize: no application/json part in engine answer (ctypes: {[p.get_content_type() for p in msg.walk()]})")
+    except Exception as e:
+        print(f"[Super] tokenize unavailable: {e}")
+    return ""
+
+async def _ace_minus(session, caption, duration):
+    payload = {"caption": caption, "lyrics": "[Instrumental]", "duration": round(float(duration), 1), "output_format": "wav16", "lm_batch_size": 1, "synth_batch_size": 1, "seed": -1}
+    await _vram_guard("ace minus")
+    async with session.post(f"{ACE_BASE}/synth", json=payload) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"ace synth failed: {resp.status}")
+        ace_id = (await resp.json())["id"]
+    dl = _poll_deadline()
+    while True:
+        _poll_check(dl, "ace synth")
+        await asyncio.sleep(1.0)
+        async with session.get(f"{ACE_BASE}/job?id={ace_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("ace job failed")
+    async with session.get(f"{ACE_BASE}/job?id={ace_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        items = parse_multipart(raw, res_resp.headers.get("Content-Type", ""))
+    wav_items = [i for i in items if i["ext"] == "wav"]
+    if not wav_items:
+        raise RuntimeError("ace returned no audio")
+    return wav_items[0]["audio"]
+
+async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
+    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+    part = int(part_s * sr)
+    codes_parts = list()
+    for off in range(0, len(data) - sr // 2, part):
+        piece = data[off:off + part]
+        buf = io.BytesIO()
+        sf.write(buf, piece, sr, format="WAV", subtype="FLOAT")
+        c = await _yue_tokenize(session, buf.getvalue())
+        if not c:
+            print(f"[Super] long tokenize: part {len(codes_parts) + 1} failed at {off / sr:.0f}s")
+            return ""
+        codes_parts.append(c)
+    codes = ",".join(codes_parts)
+    print(f"[Super] long tokenize: {len(codes_parts)} parts, {len([x for x in codes.split(',') if x.strip()])} codes")
+    return codes
+
+def _slim_wav(audio_bytes, mono_16k=False):
+    data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
+    if mono_16k:
+        step = max(1, int(round(sr / 16000.0)))
+        data = data[::step]
+        sr = sr // step
+        if data.shape[1] > 1:
+            data = data.mean(axis=1, keepdims=True)
+    elif data.shape[1] > 1:
+        data = data.mean(axis=1, keepdims=True)
+    buf = io.BytesIO()
+    sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+async def _yue_transcribe(session, audio_bytes):
+    for slim in (False, True):
+        payload = _slim_wav(audio_bytes, mono_16k=slim)
+        form = aiohttp.FormData()
+        form.add_field("audio", payload, filename="minus.wav", content_type="audio/wav")
+        async with session.post(f"{YUE_BASE}/transcribe", data=form) as resp:
+            if resp.status == 413:
+                print(f"[Super] transcribe: 413 payload too large ({len(payload) // 1024 // 1024} MB), retrying smaller")
+                continue
+            if resp.status != 200:
+                raise RuntimeError(f"transcribe failed: {resp.status}")
+            job = await resp.json()
+            job_id = job["id"]
+            break
+    else:
+        raise RuntimeError("transcribe failed: 413")
+    dl = _poll_deadline()
+    while True:
+        _poll_check(dl, "transcribe")
+        await asyncio.sleep(1.0)
+        async with session.get(f"{YUE_BASE}/job?id={job_id}") as st_resp:
+            st = await st_resp.json()
+            if st.get("status") == "done":
+                break
+            if st.get("status") in ("failed", "cancelled"):
+                raise RuntimeError("transcribe job failed")
+    async with session.get(f"{YUE_BASE}/job?id={job_id}&result=1") as res_resp:
+        raw = await res_resp.read()
+        ctype = res_resp.headers.get("Content-Type", "")
+        msg = email.message_from_bytes(b"Content-Type: " + ctype.encode("utf-8") + b"\r\n\r\n" + raw)
+        for part in msg.walk():
+            if part.get_content_type() == "application/json":
+                payload = json.loads(part.get_payload(decode=True).decode("utf-8"))
+                return (payload.get("abc") or "").strip()
+    return ""
+
+def _abc_duration(abc):
+    qpm, beats, body, bars = 120.0, 4.0, False, 0
+    for ln in abc.splitlines():
+        if not body and len(ln) >= 2 and ln[0].isalpha() and ln[1] == ":":
+            m = re.match(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", ln)
+            if m:
+                qpm = float(m.group(1))
+            else:
+                m = re.match(r"Q:\s*(\d+(?:\.\d+)?)", ln)
+                if m:
+                    qpm = float(m.group(1))
+            m = re.match(r"M:\s*(\d+)\s*/\s*\d+", ln)
+            if m:
+                beats = max(2.0, float(m.group(1)))
+            continue
+        body = True
+        if ln.strip().startswith("%"):
+            continue
+        bars += ln.count("|")
+    return bars * beats * 60.0 / max(30.0, qpm)
+
+def _abc_slice(abc, start_s, dur_s):
+    lines = abc.splitlines()
+    header, body = list(), list()
+    for ln in lines:
+        if not body and len(ln) >= 2 and ln[0].isalpha() and ln[1] == ":":
+            header.append(ln)
+        else:
+            body.append(ln)
+    qpm, beats = 120.0, 4.0
+    for ln in header:
+        m = re.match(r"Q:\s*\d+/\d+\s*=\s*(\d+(?:\.\d+)?)", ln)
+        if m:
+            qpm = float(m.group(1))
+        else:
+            m = re.match(r"Q:\s*(\d+(?:\.\d+)?)", ln)
+            if m:
+                qpm = float(m.group(1))
+        m = re.match(r"M:\s*(\d+)\s*/\s*\d+", ln)
+        if m:
+            beats = max(2.0, float(m.group(1)))
+    sec_per_bar = beats * 60.0 / max(30.0, qpm)
+    out, t, started = list(), 0.0, False
+    for ln in body:
+        if "|" not in ln:
+            if started:
+                out.append(ln)
+            continue
+        line_dur = max(1.0, ln.count("|") * sec_per_bar)
+        if not started and t + line_dur > start_s:
+            started = True
+        if started:
+            out.append(ln)
+        t += line_dur
+        if started and t >= start_s + dur_s:
+            break
+    if not out:
+        return ""
+    return "\n".join(header + out) + "\n"
+
+async def _run_super_job(local_id, title, style, lyrics, body):
+    steps = int(body.get("steps", 48))
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
+    sections = _split_long_sections(_split_sections(lyrics), style)
+    ext_codes = (body.get("source_tokens") or "").strip()
+    sec_durs = [smart_estimate_duration(text, style, 30.0, floor=25.0, cap=90.0, base=(11.0 if i == 0 else 4.0)) for i, (tag, text) in enumerate(sections)]
+    minus_name = None
+    abc_score = ""
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"{title} 🏆", "style": style, "stage": f"План: {len(sections)} кусков", "started": time.time()}
+    _CURRENT_JOB.append(local_id)
+    try:
+        async with aiohttp.ClientSession() as session:
+            user_abc = (body.get("abc") or "").strip()
+            if user_abc:
+                abc_score = user_abc
+                print(f"[Super] custom score mode (MIDI-first): {len(user_abc.splitlines())} lines, skipping ACE minus and transcribe")
+            m_dur = -1.0
+            if body.get("ace_minus") and not ext_codes and sections and not user_abc:
+                total_dur = min(sum(sec_durs) + 10.0, 570.0)
+                ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
+                ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
+                ace_cap = (ace_cap + ", " if ace_cap else "") + "instrumental, no vocals"
+                ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от ACE-Step ({int(total_dur)}s)"
+                print(f"[Super] ACE hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
+                try:
+                    minus = await _ace_minus(session, ace_cap, total_dur)
+                except RuntimeError as e:
+                    print(f"[Super] ACE minus failed at {total_dur:.0f}s ({e}), retrying with 300s cap")
+                    total_dur = min(total_dur, 300.0)
+                    minus = await _ace_minus(session, ace_cap, total_dur)
+                mdata, msr = sf.read(io.BytesIO(minus), always_2d=True)
+                mdata = trim_parasitic_tail(mdata, msr)
+                mdata = _trim_fade_tail(mdata, msr)
+                mbuf = io.BytesIO()
+                sf.write(mbuf, mdata, msr, format="WAV", subtype="FLOAT")
+                minus = mbuf.getvalue()
+                try:
+                    m_dur = sf.info(io.BytesIO(minus)).duration
+                except Exception:
+                    m_dur = -1.0
+                minus_name = f"{uuid.uuid4().hex[:10]}-ace-minus.wav"
+                with open(os.path.join(OUTPUT_DIR, minus_name), "wb") as f:
+                    f.write(minus)
+                print(f"[Super] ACE minus ready: {m_dur:.1f}s, saved output/{minus_name}")
+                ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: разбор нот минуса (SheetSage2)"
+                try:
+                    abc_score = await _yue_transcribe(session, minus)
+                except Exception as e:
+                    print(f"[Super] transcribe failed ({e}); falling back to token binding")
+                if abc_score:
+                    print(f"[Super] cover mode: score ready, {len(abc_score.splitlines())} lines")
+                else:
+                    ACTIVE_JOBS[local_id]["stage"] = "🧟 Гибрид: токенизация минуса"
+                    ext_codes = await _yue_tokenize_long(session, minus)
+                    if not ext_codes:
+                        print("[Super] ACE minus tokenize failed, falling back to YuE2 minus per chunk")
+            if abc_score:
+                try:
+                    with open(os.path.join(OUTPUT_DIR, f"{local_id}-score.abc"), "w", encoding="utf-8") as f:
+                        f.write(abc_score.rstrip() + "\n")
+                    print(f"[Super] score saved: output/{local_id}-score.abc")
+                except Exception as e:
+                    print(f"[Super] score save failed: {e}")
+            ace_minus_file = minus_name if body.get("ace_minus") else None
+            chunks, sr_ref, qc, sec_lens = list(), None, list(), [0.0]
+            if abc_score:
+                score_dur = _abc_duration(abc_score)
+                avail = max(0.0, m_dur - 5.0) if m_dur > 0 else max(0.0, score_dur - 3.0)
+                total = sum(sec_durs)
+                if total > avail > 0:
+                    sec_durs = [d * avail / total for d in sec_durs]
+                    src = "external minus" if m_dur > 0 else f"score ({score_dur:.0f}s)"
+                    print(f"[Super] {src} shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
+            elif ext_codes:
+                avail = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 - 5.0
+                total = sum(sec_durs)
+                if total > avail > 0:
+                    sec_durs = [d * avail / total for d in sec_durs]
+                    print(f"[Super] external minus shorter than lyrics plan ({avail:.0f}s < {total:.0f}s): sections scaled x{avail / total:.2f}")
+            minus_len_s = len([x for x in ext_codes.split(",") if x.strip()]) / 25.0 if ext_codes else 0.0
+            bpm = _parse_bpm(style, abc_score)
+            if abc_score:
+                windows, w_off, w_idx = list(), 0.0, list()
+                for i, d in enumerate(sec_durs):
+                    if w_idx and (sum(sec_durs[j] for j in w_idx) + d > 100.0 or len(w_idx) >= 3):
+                        windows.append((w_off, sum(sec_durs[j] for j in w_idx), w_idx))
+                        w_off += sum(sec_durs[j] for j in w_idx)
+                        w_idx = list()
+                    w_idx.append(i)
+                if w_idx:
+                    windows.append((w_off, sum(sec_durs[j] for j in w_idx), w_idx))
+                for wi, (w_off, w_dur, w_idx2) in enumerate(windows):
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    frag = _abc_slice(abc_score, w_off, w_dur)
+                    if not frag:
+                        print(f"[Super] cover window {wi + 1}: empty abc fragment, skipped")
+                        continue
+                    w_tags = " + ".join(sections[j][0] for j in w_idx2)
+                    sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + "\n[Fade Out]\n[End]"
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): вокал по нотам"
+                    vp = {"style": style, "lyrics": sec_lyr, "abc": frag, "cot": "full", "duration": w_dur + 2.5, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                    if seed > 0:
+                        vp["seed"] = seed
+                        vp["lm_seed"] = seed
+                    voc = await _yue_synth(session, vp)
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                    retried = False
+                    if _chunk_is_dead(data, sr):
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): брак, перегенерация"
+                        voc = await _yue_synth(session, vp)
+                        if local_id not in ACTIVE_JOBS:
+                            return
+                        data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                        retried = True
+                    if sr_ref is None:
+                        sr_ref = sr
+                    else:
+                        data, sr = _fit_sample_rate(data, sr, sr_ref)
+                    data = trim_parasitic_tail(data, sr)
+                    n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
+                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5})
+                    chunks.append(data.astype(np.float32))
+            for i, (tag, text) in enumerate(() if abc_score else sections):
+                if local_id not in ACTIVE_JOBS:
+                    return
+                sec_lyr = f"[{tag}]\n{text}"
+                sec_dur = sec_durs[i]
+                inst, codes = None, ""
+                if ext_codes:
+                    n_all = len([x for x in ext_codes.split(",") if x.strip()])
+                    off = sec_lens[-1]
+                    avail = n_all / 25.0 - off
+                    if avail < 7.5:
+                        print(f"[Super] external minus exhausted at {off:.1f}s, chunk {i + 1}/{len(sections)} skipped")
+                        break
+                    voc_dur = max(5.0, min(sec_dur - 2.5, avail - 2.5))
+                    codes = ext_codes
+                else:
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): минус"
+                    inst = await _yue_synth(session, {"style": style, "lyrics": "[Instrumental]", "cot": "full", "duration": sec_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"})
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    try:
+                        inst_dur_dbg = sf.info(io.BytesIO(inst)).duration
+                    except Exception:
+                        inst_dur_dbg = -1.0
+                    cap_inst = inst_dur_dbg - 2.5 if inst_dur_dbg > 0 else sec_dur
+                    voc_dur = max(10.0, min(sec_dur, cap_inst))
+                    print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
+                    codes = await _yue_tokenize(session, inst)
+                    if codes:
+                        n_codes = len([x for x in codes.split(",") if x.strip()])
+                        voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
+                        print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
+                    else:
+                        print(f"[!!] chunk {i + 1} ({tag}): binding OFF - no source codes, vocal will float (genre may drift)")
+                src_start = sec_lens[-1]
+                if inst is not None:
+                    window = _binding_window(inst_dur_dbg if inst_dur_dbg > 0 else sec_dur)
+                    voc_dur = max(10.0, sec_dur - window)
+                else:
+                    window = _binding_window(avail)
+                    voc_dur = max(5.0, min(sec_dur - window, avail - window - 2.5))
+                if codes:
+                    sec_lens.append(src_start + window)
+                    total_dur = window + voc_dur
+                    src_end = src_start + window
+                else:
+                    sec_lens.append(src_start + voc_dur)
+                    total_dur = voc_dur
+                    src_end = src_start + voc_dur
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
+                vp = {"style": style, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                if seed > 0:
+                    vp["seed"] = seed
+                    vp["lm_seed"] = seed
+                if codes:
+                    vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
+                try:
+                    voc = await _yue_synth(session, vp)
+                except RuntimeError as e:
+                    if not codes:
+                        raise
+                    n_codes_dbg = len([x for x in codes.split(",") if x.strip()])
+                    print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; breather 5s, second chance with binding")
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): второй шанс привязки"
+                    await _vram_guard("binding second chance")
+                    await asyncio.sleep(5.0)
+                    try:
+                        voc = await _yue_synth(session, vp)
+                        print(f"[Super] chunk {i + 1}: binding OK on second chance")
+                    except RuntimeError as e2:
+                        print(f"[Super] chunk {i + 1}: binding failed again ({e2}); retrying without source tokens")
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
+                        vp2 = dict(vp)
+                        vp2.pop("source_tokens", None)
+                        vp2.pop("source_start", None)
+                        vp2.pop("source_end", None)
+                        vp2["duration"] = sec_dur
+                        vp2["cot"] = "full"
+                        voc = await _yue_synth(session, vp2)
+                        vp = vp2
+                        codes = ""
+                if local_id not in ACTIVE_JOBS:
+                    return
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                retried = False
+                if _chunk_is_dead(data, sr):
+                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): брак, перегенерация"
+                    voc = await _yue_synth(session, vp)
+                    if local_id not in ACTIVE_JOBS:
+                        return
+                    data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                    retried = True
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                if sr_ref is None:
+                    sr_ref = sr
+                else:
+                    data, sr = _fit_sample_rate(data, sr, sr_ref)
+                data = trim_parasitic_tail(data, sr)
+                n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
+                chunks.append(data.astype(np.float32))
+            if not chunks:
+                raise RuntimeError("нет кусков")
+            glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
+            print(f"[Super] glued {len(chunks)} chunks, {len(chunks) - 1} beat-aligned crossfade seam(s) at real boundaries only")
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+            glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+            glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+            buf = io.BytesIO()
+            sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
+            tid = uuid.uuid4().hex[:10]
+            fname = f"{tid}.wav"
+            with open(os.path.join(OUTPUT_DIR, fname), "wb") as f:
+                f.write(buf.getvalue())
+            chunk_files = list()
+            for d, q in zip(chunks, qc):
+                cfname = f"{tid}-chunk{q['chunk']}.wav"
+                with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
+                    sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
+                chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}", "chunk": q["chunk"]})
+            if abc_score:
+                chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
+            if ace_minus_file:
+                chunk_files.insert(1, {"tag": "🧟 ACE минус", "url": f"/output/{ace_minus_file}"})
+            duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
+            tracks = load_tracks()
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{title} 🏆",
+                "style": style,
+                "lyrics": lyrics,
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": "WAV",
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": random.choice([
+                    "linear-gradient(135deg, #f59e0b, #ef4444)",
+                    "linear-gradient(135deg, #8b5cf6, #ec4899)",
+                    "linear-gradient(135deg, #10b981, #f97316)",
+                ]),
+                "semantic_tokens": "",
+                "abc": abc_score,
+                "seed": seed if seed > 0 else "",
+                "qc": qc,
+                "chunks": chunk_files,
+            })
+            save_tracks(tracks)
+            print(f"[Super] done: {len(chunks)} chunks generated, qc={qc}")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[Super] {e}")
+        if local_id in ACTIVE_JOBS:
+            ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
+            ACTIVE_JOBS[local_id]["failed_at"] = time.time()
+            await asyncio.sleep(10)
+    finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
+        ACTIVE_JOBS.pop(local_id, None)
+
+async def _run_repaint_job(local_id, track_id, chunk_no, seed):
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": f"Repaint {chunk_no}", "style": "", "started": time.time()}
+    _CURRENT_JOB.append(local_id)
+    try:
+        tracks = load_tracks()
+        t = next((x for x in tracks if x.get("id") == track_id), None)
+        if not t:
+            raise RuntimeError("track not found")
+        q = next((x for x in (t.get("qc") or []) if x.get("chunk") == chunk_no), None)
+        if not q:
+            raise RuntimeError("chunk not found in track qc")
+        abc = t.get("abc") or ""
+        n_chunks = len([c for c in (t.get("chunks") or []) if c.get("chunk")])
+        job["style"] = t.get("style", "")
+        async with aiohttp.ClientSession() as session:
+            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: вокал (repaint)"
+            if abc and q.get("w_dur"):
+                frag = _abc_slice(abc, float(q.get("w_off") or 0.0), float(q["w_dur"]))
+                if not frag:
+                    raise RuntimeError("пустой фрагмент партитуры")
+                vp = {"style": t.get("style", ""), "lyrics": q.get("lyr") or f"[{q.get('tag', '')}]", "abc": frag, "cot": "full", "duration": float(q.get("dur") or (float(q["w_dur"]) + 2.5)), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+            else:
+                lyr = q.get("lyr") or f"[{q.get('tag', '')}]\n[Fade Out]\n[End]"
+                vp = {"style": t.get("style", ""), "lyrics": lyr, "cot": "full", "duration": float(q.get("dur") or 30.0), "steps": 48, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+            if seed and seed > 0:
+                vp["seed"] = seed
+                vp["lm_seed"] = seed
+            voc = await _yue_synth(session, vp)
+            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: склейка (repaint)"
+            data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+            if _chunk_is_dead(data, sr):
+                ACTIVE_JOBS[local_id]["stage"] = f"Кусок {chunk_no}/{n_chunks}: брак, перегенерация"
+                voc = await _yue_synth(session, vp)
+                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+            data = trim_parasitic_tail(data, sr)
+            bpm = _parse_bpm(t.get("style", ""), abc)
+            sr_ref = None
+            new_chunk = None
+            buffers = list()
+            ordered = sorted((c for c in (t.get("chunks") or []) if c.get("chunk")), key=lambda c: c["chunk"])
+            for c in ordered:
+                cpath = os.path.join(OUTPUT_DIR, os.path.basename(c["url"]))
+                d, s = sf.read(cpath, always_2d=True)
+                if sr_ref is None:
+                    sr_ref = s
+                if s != sr_ref:
+                    d, s = _fit_sample_rate(d, s, sr_ref)
+                if c["chunk"] == chunk_no:
+                    nd = data
+                    if nd.shape[1] != d.shape[1]:
+                        nd = nd.mean(axis=1, keepdims=True) if nd.shape[1] > 1 else np.repeat(nd, d.shape[1], axis=1)
+                    nd, _ = _fit_sample_rate(nd, sr, sr_ref)
+                    new_chunk = nd.astype(np.float32)
+                    buffers.append(new_chunk)
+                else:
+                    buffers.append(d.astype(np.float32))
+            if not buffers or new_chunk is None:
+                raise RuntimeError("нет кусков для склейки")
+            glued = await asyncio.to_thread(glue_chunks, buffers, sr_ref, 0.4, bpm)
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+            glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
+            glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
+            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+            buf = io.BytesIO()
+            sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
+            tid = uuid.uuid4().hex[:10]
+            fname = f"{tid}.wav"
+            with open(os.path.join(OUTPUT_DIR, fname), "wb") as f:
+                f.write(buf.getvalue())
+            cfname = f"{tid}-chunk{chunk_no}.wav"
+            with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
+                sf.write(f, new_chunk, sr_ref, format="WAV", subtype="FLOAT")
+            chunk_files = list()
+            for c in (t.get("chunks") or []):
+                if c.get("chunk") == chunk_no:
+                    chunk_files.append({"tag": c.get("tag", ""), "url": f"/output/{cfname}", "chunk": chunk_no})
+                else:
+                    chunk_files.append(dict(c))
+            qc_new = [dict(x) for x in (t.get("qc") or [])]
+            for x in qc_new:
+                if x.get("chunk") == chunk_no:
+                    x["repainted"] = True
+            duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{t.get('title', '')} (repaint {chunk_no})",
+                "style": t.get("style", ""),
+                "lyrics": t.get("lyrics", ""),
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": "WAV",
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": t.get("cover") or random.choice([
+                    "linear-gradient(135deg, #f59e0b, #ef4444)",
+                    "linear-gradient(135deg, #8b5cf6, #ec4899)",
+                    "linear-gradient(135deg, #10b981, #f97316)",
+                ]),
+                "semantic_tokens": t.get("semantic_tokens", ""),
+                "abc": t.get("abc", ""),
+                "seed": seed if seed and seed > 0 else t.get("seed", ""),
+                "qc": qc_new,
+                "chunks": chunk_files,
+            })
+            save_tracks(tracks)
+            print(f"[Repaint] done: chunk {chunk_no} of {track_id} -> {tid}")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[Repaint] {e}")
+        if local_id in ACTIVE_JOBS:
+            ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
+            ACTIVE_JOBS[local_id]["failed_at"] = time.time()
+            await asyncio.sleep(10)
+    finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
+        ACTIVE_JOBS.pop(local_id, None)
+
+async def _run_job(local_id, title, payload):
+    job = ACTIVE_JOBS[local_id] = {"id": local_id, "yue_id": "", "title": title, "style": payload.get("style", ""), "started": time.time()}
+    _CURRENT_JOB.append(local_id)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{YUE_BASE}/synth", json=payload) as resp:
+                if resp.status != 200:
+                    ACTIVE_JOBS.pop(local_id, None)
+                    return
+                res = await resp.json()
+                yue_id = res["id"]
+                ACTIVE_JOBS[local_id]["yue_id"] = yue_id
+            dl = _poll_deadline()
+            while True:
+                _poll_check(dl, "engine job")
+                await asyncio.sleep(0.5)
+                if local_id not in ACTIVE_JOBS:
+                    return
+                async with session.get(f"{YUE_BASE}/job?id={yue_id}") as st_resp:
+                    st = await st_resp.json()
+                    if st.get("status") == "done":
+                        break
+                    if st.get("status") in ("failed", "cancelled"):
+                        ACTIVE_JOBS.pop(local_id, None)
+                        return
+            async with session.get(f"{YUE_BASE}/job?id={yue_id}&result=1") as res_resp:
+                raw_bytes = await res_resp.read()
+                ctype = res_resp.headers.get("Content-Type", "")
+
+        items = parse_multipart(raw_bytes, ctype)
+        items = [i for i in items if i["ext"] == "wav"] or items[:1]
+        tracks = load_tracks()
+        grads = [
+            "linear-gradient(135deg, #f97316, #db2777)",
+            "linear-gradient(135deg, #8b5cf6, #06b6d4)",
+            "linear-gradient(135deg, #10b981, #3b82f6)",
+            "linear-gradient(135deg, #ec4899, #8b5cf6)",
+        ]
+        bpm = _parse_bpm(payload.get("style", ""), payload.get("abc", ""))
+        for idx, item in enumerate(items):
+            tid = uuid.uuid4().hex[:10]
+            ext = item["ext"]
+            fname = f"{tid}.{ext}"
+            clean_audio, clean_ext = postprocess_audio(item["audio"], ext, bpm)
+            fname = f"{tid}.{clean_ext}"
+            ext = clean_ext
+            fpath = os.path.join(OUTPUT_DIR, fname)
+            with open(fpath, "wb") as f:
+                f.write(clean_audio)
+            try:
+                duration = int(round(sf.info(fpath).duration))
+            except Exception:
+                duration = int(payload.get("duration", 270))
+            meta = item["meta"]
+            ver = f" (v{idx + 1})" if len(items) > 1 else ""
+            tracks.insert(0, {
+                "id": tid,
+                "title": f"{title}{ver}",
+                "style": payload.get("style", ""),
+                "lyrics": payload.get("lyrics", ""),
+                "filename": fname,
+                "url": f"/output/{fname}",
+                "format": ext.upper(),
+                "duration": duration,
+                "created_at": time.strftime("%H:%M"),
+                "liked": False,
+                "cover": random.choice(grads),
+                "semantic_tokens": meta.get("semantic_tokens", ""),
+                "abc": meta.get("abc", ""),
+                "seed": payload.get("seed", ""),
+            })
+        save_tracks(tracks)
+    except Exception as e:
+        traceback.print_exc()
+        print(f"[Error] {e}")
+    finally:
+        _dump_job_log(job, local_id)
+        if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
+            _CURRENT_JOB.pop()
+        ACTIVE_JOBS.pop(local_id, None)
+
+@app.post("/api/generate")
+async def generate_song(request: Request):
+    body = await request.json()
+    title = (body.get("title") or "").strip() or "Без названия"
+    style = _expand_style((body.get("style") or "").strip())
+    lyrics = (body.get("lyrics") or "").strip()
+    if body.get("instrumental"):
+        lyrics = "[Instrumental]"
+    elif not lyrics:
+        lyrics = "[Verse]\nНочной город светит огнями\nКузька звучит между нами\n[Chorus]\nМы летим сквозь этот ритм\nВся планета с нами спит"
+
+    if not body.get("instrumental"):
+        if "[Fade Out]" not in lyrics and "[End]" not in lyrics:
+            lyrics = lyrics + "\n[Fade Out]\n[End]"
+    req_dur = float(body.get("duration", 240))
+    if body.get("auto_duration", True) and not body.get("instrumental"):
+        req_dur = smart_estimate_duration(lyrics, style, req_dur)
+
+    if body.get("super_mode"):
+        local_id = uuid.uuid4().hex[:8]
+        asyncio.create_task(_run_super_job(local_id, title, style, lyrics, body))
+        return {"job_id": local_id}
+
+    payload = {
+        "style": style,
+        "lyrics": lyrics,
+        "cot": "full",
+        "duration": req_dur,
+        "steps": int(body.get("steps", 48)),
+        "lm_batch_size": int(body.get("batch_size", 1)),
+        "synth_batch_size": 1,
+        "output_format": body.get("output_format", "wav32"),
+    }
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
+    if seed > 0:
+        payload["seed"] = seed
+        payload["lm_seed"] = seed
+    if (body.get("abc") or "").strip():
+        payload["abc"] = body["abc"].strip()
+    if body.get("semantic_tokens"):
+        payload["semantic_tokens"] = body["semantic_tokens"]
+    if body.get("source_tokens"):
+        payload["source_tokens"] = body["source_tokens"]
+        payload["source_start"] = float(body.get("source_start", 0))
+        payload["source_end"] = float(body.get("source_end", -1))
+
+    local_id = uuid.uuid4().hex[:8]
+    asyncio.create_task(_run_job(local_id, title, payload))
+    return {"job_id": local_id}
+
+@app.post("/api/repaint")
+async def repaint_chunk(request: Request):
+    body = await request.json()
+    track_id = (body.get("track_id") or "").strip()
+    try:
+        chunk_no = int(body.get("chunk") or 0)
+    except Exception:
+        chunk_no = 0
+    try:
+        seed = int(body.get("seed") or 0)
+    except Exception:
+        seed = 0
+    if not track_id or chunk_no <= 0:
+        return {"error": "нужны track_id и номер куска"}
+    tracks = load_tracks()
+    t = next((x for x in tracks if x.get("id") == track_id), None)
+    if not t or not any(c.get("chunk") == chunk_no for c in (t.get("chunks") or [])):
+        return {"error": "кусок не найден (repaint доступен для супер-режима)"}
+    local_id = uuid.uuid4().hex[:8]
+    asyncio.create_task(_run_repaint_job(local_id, track_id, chunk_no, seed))
+    return {"job_id": local_id}
+
+@app.post("/api/ai_lyrics")
+async def ai_lyrics(request: Request):
+    body = await request.json()
+    topic = (body.get("topic") or "").strip()
+    style = (body.get("style") or "").strip()
+    if not topic:
+        return {"error": "опиши тему песни"}
+    model = os.environ.get("OLLAMA_MODEL", "llama3.2")
+    prompt = (f"Напиши текст песни на русском языке. Тема: {topic}. Стиль: {style or 'любой'}. "
+              "Структура: [Verse], [Chorus], [Bridge], [Outro]; куплеты по 4 строки, припев цепкий и повторяемый. "
+              "Без пояснений и вступлений — только текст песни с тегами секций в квадратных скобках.")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post("http://127.0.0.1:11434/api/generate", json={"model": model, "prompt": prompt, "stream": False}, timeout=aiohttp.ClientTimeout(total=180)) as resp:
+                if resp.status != 200:
+                    return {"error": f"Ollama вернула {resp.status} (модель {model})"}
+                text = ((await resp.json()).get("response") or "").strip()
+        if not text:
+            return {"error": "Ollama вернула пустой текст"}
+        return {"lyrics": text}
+    except Exception:
+        return {"error": f"Ollama не отвечает на localhost:11434. Установи ollama.com и сделай: ollama pull {model}"}
+
+@app.post("/api/cancel/{local_id}")
+async def cancel_job(local_id: str):
+    job = ACTIVE_JOBS.pop(local_id, None)
+    if job and job.get("yue_id"):
+        try:
+            async with aiohttp.ClientSession() as session:
+                await session.post(f"{YUE_BASE}/job?id={job['yue_id']}&cancel=1")
+        except Exception:
+            pass
+    return {"ok": True}
+
+_CPU_TIMES = {"t": 0.0, "idle": 0, "total": 0}
+_NV_CACHE = {"t": 0.0, "gpu": None, "vram": None}
+
+def _cpu_percent():
+    try:
+        import psutil
+        return float(psutil.cpu_percent())
+    except Exception:
+        pass
+    if os.name != "nt":
+        return None
+    try:
+        idle = ctypes.c_ulonglong()
+        kernel = ctypes.c_ulonglong()
+        user = ctypes.c_ulonglong()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        idle_v, total_v = idle.value, kernel.value + user.value
+        now = time.time()
+        prev = _CPU_TIMES
+        if prev["total"] and now > prev["t"]:
+            d_total, d_idle = total_v - prev["total"], idle_v - prev["idle"]
+            if d_total > 0:
+                prev.update(t=now, idle=idle_v, total=total_v)
+                return max(0.0, min(100.0, (d_total - d_idle) * 100.0 / d_total))
+        prev.update(t=now, idle=idle_v, total=total_v)
+    except Exception:
+        pass
+    return None
+
+def _ram_info():
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return vm.used, vm.total, vm.percent
+    except Exception:
+        pass
+    if os.name != "nt":
+        return None
+    try:
+        class _MemStat(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        st = _MemStat()
+        st.dwLength = ctypes.sizeof(_MemStat)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            used = st.ullTotalPhys - st.ullAvailPhys
+            return used, st.ullTotalPhys, used * 100.0 / st.ullTotalPhys
+    except Exception:
+        pass
+    return None
+
+def _nvidia_info():
+    now = time.time()
+    if _NV_CACHE["t"] and now - _NV_CACHE["t"] < 1.0:
+        return _NV_CACHE["gpu"], _NV_CACHE["vram"]
+    gpu = vram = None
+    exe = shutil.which("nvidia-smi") or (r"C:\\Windows\\System32\\nvidia-smi.exe" if os.name == "nt" else None)
+    if exe and os.path.exists(exe):
+        try:
+            out = subprocess.run([exe, "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            parts = out.strip().splitlines()[0].split(",")
+            gpu = float(parts[0])
+            vram = (float(parts[1]), float(parts[2]))
+        except Exception:
+            pass
+    _NV_CACHE.update(t=now, gpu=gpu, vram=vram)
+    return gpu, vram
+
+@app.get("/api/sysload")
+async def api_sysload():
+    cpu = _cpu_percent()
+    ram = _ram_info()
+    gpu, vram = _nvidia_info()
+    return {
+        "cpu": round(cpu) if cpu is not None else None,
+        "ram": {"used_gb": round(ram[0] / 2**30, 1), "total_gb": round(ram[1] / 2**30, 1), "pct": round(ram[2])} if ram else None,
+        "gpu": int(gpu) if gpu is not None else None,
+        "vram": {"used_gb": round(vram[0] / 1024, 1), "total_gb": round(vram[1] / 1024, 1), "pct": round(vram[0] * 100.0 / vram[1])} if vram else None,
+    }
+
+def open_browser():
+    if os.environ.get("STUDIO_NO_BROWSER"):
+        return
+    time.sleep(1.5)
+    webbrowser.open("http://127.0.0.1:8088")
+
+if __name__ == "__main__":
+    threading.Thread(target=open_browser, daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=8088, log_level="warning")

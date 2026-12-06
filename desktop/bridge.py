@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Pure-python client for the Suno Local FastAPI backend (studio.py).
+
+No Qt here on purpose: this module is fully testable headless.
+The PySide6 UI (suno_app.py) uses it for every request.
+"""
+
+import json
+import os
+import urllib.request
+
+
+class StudioError(RuntimeError):
+    pass
+
+
+class StudioClient:
+    def __init__(self, base=None, timeout=15):
+        self.base = (base or os.environ.get("STUDIO_URL") or "http://127.0.0.1:8088").rstrip("/")
+        self.timeout = timeout
+
+    def _req(self, method, path, body=None, raw=False):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            payload = r.read()
+        if raw:
+            return payload
+        if not payload:
+            return {}
+        return json.loads(payload.decode("utf-8"))
+
+    # --- status ---
+    def health(self):
+        return self._req("GET", "/api/health")
+
+    def online(self):
+        try:
+            return self.health().get("status") == "online"
+        except Exception:
+            return False
+
+    def sysload(self):
+        return self._req("GET", "/api/sysload")
+
+    def tracks(self):
+        d = self._req("GET", "/api/tracks")
+        return d.get("tracks", []), d.get("active_jobs", [])
+
+    # --- actions ---
+    def generate(self, payload):
+        return self._req("POST", "/api/generate", payload)
+
+    def rebuild(self, track_id, order, drop):
+        return self._req("POST", "/api/rebuild",
+                         {"track_id": track_id, "order": order, "drop": list(drop)})
+
+    def repaint(self, track_id, chunk, seed=""):
+        return self._req("POST", "/api/repaint",
+                         {"track_id": track_id, "chunk": chunk, "seed": seed})
+
+    def cancel(self, job_id):
+        return self._req("POST", f"/api/cancel/{job_id}")
+
+    def like(self, track_id):
+        return self._req("POST", f"/api/tracks/{track_id}/like")
+
+    def delete(self, track_id):
+        return self._req("DELETE", f"/api/tracks/{track_id}")
+
+    def clear(self):
+        return self._req("DELETE", "/api/tracks")
+
+    def ai_lyrics(self, topic, style):
+        return self._req("POST", "/api/ai_lyrics", {"topic": topic, "style": style})
+
+    # --- files ---
+    def download(self, url, dest):
+        """Download /output/... file to dest path. Returns dest."""
+        if url.startswith("/"):
+            url = self.base + url
+        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+        return dest

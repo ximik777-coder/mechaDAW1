@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Suno Local Studio - native PySide6 desktop app (Stage 6).
+
+Full replacement of the browser UI: create panel, queue, library,
+track info with QC + Constructor, system monitor and audio player.
+Talks to the FastAPI backend (studio.py) through desktop/bridge.py.
+
+Run:  python desktop/suno_app.py   (backend must be up, e.g. via launcher)
+Requires:  pip install PySide6
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from bridge import StudioClient, StudioError  # noqa: E402
+
+from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtGui import QFont  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSplitter,
+    QVBoxLayout, QWidget)
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    HAVE_PLAYER = True
+except Exception:
+    HAVE_PLAYER = False
+
+ACCENT = "#f97316"
+STYLE = """
+QMainWindow, QWidget { background:#0e0e11; color:#fafafa; font-size:13px; }
+QGroupBox { border:1px solid #27272a; border-radius:10px; margin-top:10px; padding-top:6px; }
+QGroupBox::title { subcontrol-origin: margin; left:10px; color:#a1a1aa; }
+QLineEdit, QPlainTextEdit, QComboBox, QListWidget {
+    background:#141417; border:1px solid #27272a; border-radius:8px; padding:4px; }
+QListWidget::item { padding:6px; border-radius:6px; }
+QListWidget::item:selected { background:#3f2a12; color:#fff; }
+QPushButton { background:#1f1f23; border:1px solid #2e2e34; border-radius:8px; padding:6px 10px; }
+QPushButton:hover { border-color:%s; }
+QPushButton#primary { background:#%s; color:#fff; font-weight:800; border:none; padding:12px; }
+QPushButton#drop { color:#ef4444; }
+QLabel#muted { color:#71717a; font-size:11px; }
+QLabel#head { font-size:15px; font-weight:800; }
+QSlider::groove:horizontal { height:6px; background:#27272a; border-radius:3px; }
+QSlider::handle:horizontal { width:14px; margin:-5px 0; border-radius:7px; background:%s; }
+""" % (ACCENT, "f97316", ACCENT)
+
+
+class ConstructorPanel(QWidget):
+    """Chunk reorder/drop/play panel (same as web Constructor)."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.track = None
+        self.order = []
+        self.drop = set()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.title = QLabel("🎛 Конструктор")
+        self.title.setObjectName("head")
+        self.title.setStyleSheet("color:#8b5cf6;")
+        lay.addWidget(self.title)
+        self.list = QListWidget()
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, cb in (("▲", self.up), ("▼", self.down), ("▷", self.play),
+                         ("✕", self.drop_chunk), ("↩", self.restore)):
+            b = QPushButton(text)
+            b.setFixedWidth(38)
+            b.clicked.connect(cb)
+            row.addWidget(b)
+        lay.addLayout(row)
+        build = QPushButton("🎛 Пересобрать трек")
+        build.clicked.connect(self.rebuild)
+        lay.addWidget(build)
+        hint = QLabel("▲▼ порядок • ▷ слушать • ✕ исключить • ↩ вернуть\nСтарая версия остаётся в output")
+        hint.setObjectName("muted")
+        lay.addWidget(hint)
+
+    def load(self, track):
+        self.track = track
+        self.drop = set()
+        self.order = sorted(int(c["chunk"]) for c in (track.get("chunks") or []) if c.get("chunk") is not None)
+        self.setVisible(bool(self.order))
+        self.redraw()
+
+    def redraw(self):
+        self.list.clear()
+        chunks = {int(c["chunk"]): c for c in ((self.track or {}).get("chunks") or []) if c.get("chunk") is not None}
+        for i, n in enumerate(self.order):
+            tag = chunks.get(n, {}).get("tag", f"Кусок {n}")
+            if n in self.drop:
+                tag += "  (исключён)"
+            it = QListWidgetItem(f"{i + 1}. {tag}")
+            if n in self.drop:
+                it.setForeground(Qt.gray)
+            self.list.addItem(it)
+        ver = (self.track or {}).get("version")
+        self.title.setText("🎛 Конструктор" + (f" — версия v{ver}" if ver else ""))
+
+    def _sel(self):
+        r = self.list.currentRow()
+        return r if 0 <= r < len(self.order) else -1
+
+    def up(self):
+        r = self._sel()
+        if r > 0:
+            self.order[r - 1], self.order[r] = self.order[r], self.order[r - 1]
+            self.list.setCurrentRow(r - 1)
+            self.redraw()
+
+    def down(self):
+        r = self._sel()
+        if 0 <= r < len(self.order) - 1:
+            self.order[r + 1], self.order[r] = self.order[r], self.order[r + 1]
+            self.list.setCurrentRow(r + 1)
+            self.redraw()
+
+    def play(self):
+        r = self._sel()
+        if r < 0 or not self.track:
+            return
+        n = self.order[r]
+        for c in (self.track.get("chunks") or []):
+            if c.get("chunk") is not None and int(c["chunk"]) == n:
+                self.app.play_url(c.get("url", ""))
+                return
+
+    def drop_chunk(self):
+        r = self._sel()
+        if r < 0:
+            return
+        n = self.order[r]
+        if n in self.drop:
+            self.drop.discard(n)
+        else:
+            if len(self.drop) + 1 >= len(self.order):
+                QMessageBox.information(self, "Конструктор", "Нельзя исключить все куски!")
+                return
+            self.drop.add(n)
+        self.redraw()
+
+    def restore(self):
+        if self.track:
+            self.load(self.track)
+
+    def rebuild(self):
+        if not self.track:
+            return
+        try:
+            r = self.app.client.rebuild(self.track["id"], self.order, self.drop)
+        except StudioError as e:
+            QMessageBox.warning(self, "Конструктор", str(e))
+            return
+        QMessageBox.information(self, "Конструктор",
+                                f"Готово: версия v{r.get('version')} собрана ({r.get('duration')}s)")
+        self.app.refresh()
+
+
+class CreatePanel(QWidget):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        g1 = QGroupBox("Песня")
+        f = QGridLayout(g1)
+        self.title = QLineEdit()
+        self.title.setPlaceholderText("Название трека")
+        self.style = QLineEdit()
+        self.style.setPlaceholderText("Коротко: поёт девушка, киберпанк-рок")
+        self.lyrics = QPlainTextEdit()
+        self.lyrics.setPlaceholderText("Текст песни, куплеты разделяй пустой строкой")
+        self.lyrics.setFixedHeight(110)
+        self.abc = QPlainTextEdit()
+        self.abc.setPlaceholderText("ABC-партитура (необязательно): X:1, M:4/4, Q:1/4=128...")
+        self.abc.setFixedHeight(60)
+        f.addWidget(QLabel("Название"), 0, 0)
+        f.addWidget(self.title, 0, 1)
+        f.addWidget(QLabel("Стиль"), 1, 0)
+        f.addWidget(self.style, 1, 1)
+        f.addWidget(QLabel("Текст"), 2, 0, Qt.AlignTop)
+        f.addWidget(self.lyrics, 2, 1)
+        row = QHBoxLayout()
+        ai = QPushButton("AI-текст")
+        clr = QPushButton("Очистить")
+        ai.clicked.connect(self.ai_lyrics)
+        clr.clicked.connect(self.lyrics.clear)
+        row.addWidget(ai)
+        row.addWidget(clr)
+        row.addStretch(1)
+        f.addLayout(row, 3, 1)
+        f.addWidget(QLabel("🎼 Партитура"), 4, 0, Qt.AlignTop)
+        f.addWidget(self.abc, 4, 1)
+        lay.addWidget(g1)
+
+        g2 = QGroupBox("Режимы")
+        v = QVBoxLayout(g2)
+        self.inst = QCheckBox("Instrumental")
+        self.smart = QCheckBox("Smart Producer (Авто-сек + Анти-стык)")
+        self.smart.setChecked(True)
+        self.super_ = QCheckBox("🏆 Супер-режим (минус → вокал → склейка)")
+        self.super_.setStyleSheet("color:#f97316;")
+        self.hybrid = QCheckBox("🧿 Гибрид (минус от ACE-Step)")
+        self.hybrid.setStyleSheet("color:#eab308;")
+        for w in (self.inst, self.smart, self.super_, self.hybrid):
+            v.addWidget(w)
+        lay.addWidget(g2)
+
+        g3 = QGroupBox("Параметры")
+        gr = QGridLayout(g3)
+        self.batch = QComboBox()
+        self.batch.addItems(["1 трек", "2 трека"])
+        self.steps = QComboBox()
+        self.steps.addItems(["32 (Стандарт)", "48 (Студия)", "64 (Ультра)"])
+        self.steps.setCurrentIndex(1)
+        self.seed = QLineEdit()
+        self.seed.setPlaceholderText("пусто = случайный")
+        gr.addWidget(QLabel("Версии"), 0, 0)
+        gr.addWidget(self.batch, 0, 1)
+        gr.addWidget(QLabel("Шаги"), 1, 0)
+        gr.addWidget(self.steps, 1, 1)
+        gr.addWidget(QLabel("Seed"), 2, 0)
+        gr.addWidget(self.seed, 2, 1)
+        lay.addWidget(g3)
+
+        self.create = QPushButton("Create")
+        self.create.setObjectName("primary")
+        self.create.clicked.connect(self.app.submit)
+        lay.addWidget(self.create)
+        lay.addStretch(1)
+
+    def payload(self):
+        return {
+            "title": self.title.text().strip() or "Без названия",
+            "style": self.style.text().strip(),
+            "lyrics": self.lyrics.toPlainText(),
+            "abc": self.abc.toPlainText().strip(),
+            "seed": self.seed.text().strip(),
+            "instrumental": self.inst.isChecked(),
+            "auto_duration": self.smart.isChecked(),
+            "super_mode": self.super_.isChecked(),
+            "ace_minus": self.hybrid.isChecked(),
+            "duration": 270,
+            "batch_size": "1" if self.batch.currentIndex() == 0 else "2",
+            "output_format": "wav32",
+            "steps": "32" if self.steps.currentIndex() == 0 else ("48" if self.steps.currentIndex() == 1 else "64"),
+            "source_tokens": "",
+            "semantic_tokens": "",
+        }
+
+    def ai_lyrics(self):
+        topic, ok = QInputDialog.getText(self, "AI-текст (Ollama)", "Опиши тему песни:")
+        if not ok or not topic:
+            return
+        try:
+            d = self.app.client.ai_lyrics(topic, self.style.text())
+        except StudioError as e:
+            QMessageBox.warning(self, "AI", str(e))
+            return
+        if d.get("lyrics"):
+            self.lyrics.setPlainText(d["lyrics"])
+        else:
+            QMessageBox.warning(self, "AI", d.get("error", "Ollama не ответила"))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.client = StudioClient()
+        self.tracks = []
+        self.jobs = []
+        self.selected_id = None
+        self.setWindowTitle("Suno Local Studio")
+        self.resize(1280, 800)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+
+        # --- status strip ---
+        srow = QHBoxLayout()
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color:#ef4444;")
+        self.stat = QLabel("Бэкенд не отвечает — запусти start_suno.bat")
+        self.stat.setObjectName("muted")
+        srow.addWidget(self.dot)
+        srow.addWidget(self.stat)
+        srow.addStretch(1)
+        self.hw = QLabel("")
+        self.hw.setObjectName("muted")
+        srow.addWidget(self.hw)
+        root.addLayout(srow)
+
+        split = QSplitter()
+        root.addWidget(split, 1)
+
+        self.create_panel = CreatePanel(self)
+        split.addWidget(self.create_panel)
+
+        mid = QWidget()
+        mlay = QVBoxLayout(mid)
+        mlay.setContentsMargins(0, 0, 0, 0)
+        mlay.addWidget(QLabel("⏳ Очередь генераций"))
+        self.jobs_list = QListWidget()
+        self.jobs_list.setFixedHeight(90)
+        self.jobs_list.itemDoubleClicked.connect(self.cancel_job)
+        mlay.addWidget(self.jobs_list)
+        head = QHBoxLayout()
+        lab = QLabel("🎧 Библиотека")
+        lab.setObjectName("head")
+        head.addWidget(lab)
+        head.addStretch(1)
+        like = QPushButton("♥")
+        like.setFixedWidth(34)
+        like.clicked.connect(self.like_sel)
+        wav = QPushButton("Скачать WAV")
+        wav.clicked.connect(self.download_sel)
+        dele = QPushButton("Удалить")
+        dele.setObjectName("drop")
+        dele.clicked.connect(self.delete_sel)
+        for b in (like, wav, dele):
+            head.addWidget(b)
+        mlay.addLayout(head)
+        self.tracks_list = QListWidget()
+        self.tracks_list.itemSelectionChanged.connect(self.on_select)
+        self.tracks_list.itemDoubleClicked.connect(lambda *_: self.play_sel())
+        mlay.addWidget(self.tracks_list, 1)
+        split.addWidget(mid)
+
+        right = QWidget()
+        rlay = QVBoxLayout(right)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        self.i_title = QLabel("Выберите трек")
+        self.i_title.setObjectName("head")
+        self.i_style = QLabel("")
+        self.i_style.setObjectName("muted")
+        self.i_style.setWordWrap(True)
+        self.i_lyr = QPlainTextEdit()
+        self.i_lyr.setReadOnly(True)
+        self.i_lyr.setFixedHeight(120)
+        self.i_qc = QListWidget()
+        self.i_qc.setFixedHeight(90)
+        self.i_qc.itemDoubleClicked.connect(self.repaint_chunk)
+        self.con = ConstructorPanel(self)
+        rlay.addWidget(self.i_title)
+        rlay.addWidget(self.i_style)
+        rlay.addWidget(QLabel("Текст"))
+        rlay.addWidget(self.i_lyr)
+        rlay.addWidget(QLabel("QC кусков (двойной клик = repaint)"))
+        rlay.addWidget(self.i_qc)
+        rlay.addWidget(self.con, 1)
+        split.addWidget(right)
+        split.setSizes([380, 480, 380])
+
+        # --- player bar ---
+        prow = QHBoxLayout()
+        self.pp = QPushButton("▶")
+        self.pp.setFixedWidth(44)
+        self.pp.clicked.connect(self.toggle_play)
+        self.p_title = QLabel("Нет трека")
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.setRange(0, 100)
+        if HAVE_PLAYER:
+            self.audio = QAudioOutput()
+            self.player = QMediaPlayer()
+            self.player.setAudioOutput(self.audio)
+            self.player.positionChanged.connect(self._pos)
+            self.player.durationChanged.connect(self._dur)
+            self.player.playbackStateChanged.connect(self._state)
+        else:
+            self.player = None
+            self.pp.setEnabled(False)
+            self.p_title.setText("Плеер недоступен (нет QtMultimedia)")
+        prow.addWidget(self.pp)
+        prow.addWidget(self.p_title, 1)
+        prow.addWidget(self.seek, 3)
+        root.addLayout(prow)
+
+        self.refresh()
+        self.t_refresh = QTimer(self)
+        self.t_refresh.timeout.connect(self.refresh)
+        self.t_refresh.start(3000)
+        self.t_sys = QTimer(self)
+        self.t_sys.timeout.connect(self.sysload)
+        self.t_sys.start(2000)
+        self.sysload()
+
+    # ---------- data ----------
+    def refresh(self):
+        try:
+            self.tracks, self.jobs = self.client.tracks()
+        except Exception:
+            self.dot.setStyleSheet("color:#ef4444;")
+            self.stat.setText("Бэкенд не отвечает — запусти start_suno.bat")
+            return
+        if any(j.get("yue_ok") for j in self.jobs) or self.client.online():
+            self.dot.setStyleSheet("color:#22c55e;")
+            self.stat.setText("Онлайн")
+        else:
+            self.dot.setStyleSheet("color:#eab308;")
+            self.stat.setText("Студия работает, движок 8087 спит — запусти start_suno.bat")
+        sel = self.selected_id
+        self.jobs_list.clear()
+        for j in self.jobs:
+            it = QListWidgetItem(f"⏳ {j.get('title', '')} — {j.get('stage', '')} (двойной клик = отмена)")
+            self.jobs_list.addItem(it)
+        self.tracks_list.blockSignals(True)
+        self.tracks_list.clear()
+        for t in self.tracks:
+            it = QListWidgetItem(f"{'♥ ' if t.get('liked') else ''}{t['title']}   •   {t.get('format', '')} {t.get('duration', 0)}s"
+                                 + (f"   •   v{t['version']}" if t.get("version") else ""))
+            it.setData(Qt.UserRole, t["id"])
+            self.tracks_list.addItem(it)
+            if t["id"] == sel:
+                it.setSelected(True)
+        self.tracks_list.blockSignals(False)
+        if sel and not any(t["id"] == sel for t in self.tracks):
+            self.selected_id = None
+
+    def sysload(self):
+        try:
+            d = self.client.sysload()
+        except Exception:
+            return
+        parts = []
+        parts.append(f"CPU {d['cpu']}%" if d.get("cpu") is not None else "CPU n/a")
+        if d.get("ram"):
+            parts.append(f"RAM {d['ram']['used_gb']}/{d['ram']['total_gb']}G")
+        if d.get("gpu") is not None:
+            parts.append(f"GPU {d['gpu']}%")
+        if d.get("vram"):
+            parts.append(f"VRAM {d['vram']['used_gb']}/{d['vram']['total_gb']}G")
+        self.hw.setText(" • ".join(parts))
+
+    # ---------- actions ----------
+    def submit(self):
+        p = self.create_panel.payload()
+        if not p["lyrics"] and not p["instrumental"] and not p["abc"]:
+            QMessageBox.information(self, "Create", "Введи текст песни (или поставь Instrumental)")
+            return
+        try:
+            self.client.generate(p)
+        except StudioError as e:
+            QMessageBox.warning(self, "Create", str(e))
+            return
+        self.create_panel.title.setText("")
+        self.refresh()
+
+    def cancel_job(self, it):
+        row = self.jobs_list.row(it)
+        if 0 <= row < len(self.jobs):
+            try:
+                self.client.cancel(self.jobs[row]["id"])
+            except Exception:
+                pass
+            self.refresh()
+
+    def on_select(self):
+        items = self.tracks_list.selectedItems()
+        if not items:
+            return
+        tid = items[0].data(Qt.UserRole)
+        if tid == self.selected_id:
+            return
+        self.selected_id = tid
+        t = next((x for x in self.tracks if x["id"] == tid), None)
+        if not t:
+            return
+        self.i_title.setText(t["title"])
+        self.i_style.setText(t["style"] + (f"\nSeed: {t['seed']}" if t.get("seed") else ""))
+        self.i_lyr.setPlainText(t.get("lyrics") or "[Instrumental]")
+        self.i_qc.clear()
+        for q in (t.get("qc") or []):
+            self.i_qc.addItem(f"Кусок {q['chunk']} ({q['tag']}): привязка {'✓' if q.get('ref') else '✗'}, {q.get('dur', 0):.0f}s")
+        self.con.load(t)
+        self.p_title.setText(t["title"])
+        self.play_url(t.get("url", ""))
+
+    def _track(self):
+        return next((x for x in self.tracks if x["id"] == self.selected_id), None)
+
+    def like_sel(self):
+        if self._track():
+            try:
+                self.client.like(self.selected_id)
+            except Exception:
+                pass
+            self.refresh()
+
+    def delete_sel(self):
+        t = self._track()
+        if not t:
+            return
+        if QMessageBox.question(self, "Удалить", f"Удалить «{t['title']}»? Файл стирается с диска.") != QMessageBox.Yes:
+            return
+        try:
+            self.client.delete(self.selected_id)
+        except Exception:
+            pass
+        self.selected_id = None
+        self.refresh()
+
+    def download_sel(self):
+        t = self._track()
+        if not t:
+            return
+        dest, _ = QFileDialog.getSaveFileName(self, "Сохранить WAV", t["title"] + ".wav", "WAV (*.wav)")
+        if not dest:
+            return
+        try:
+            self.client.download(t.get("url", ""), dest)
+            QMessageBox.information(self, "Скачать", "Сохранено: " + dest)
+        except Exception as e:
+            QMessageBox.warning(self, "Скачать", str(e))
+
+    def repaint_chunk(self, it):
+        t = self._track()
+        if not t:
+            return
+        q = (t.get("qc") or [])[self.i_qc.row(it)]
+        seed, ok = QInputDialog.getText(self, "Repaint куска", "Seed (пусто = случайный):")
+        if not ok:
+            return
+        try:
+            self.client.repaint(t["id"], q["chunk"], seed.strip())
+            QMessageBox.information(self, "Repaint", f"Кусок {q['chunk']} перегенерируется — результат появится в списке")
+        except StudioError as e:
+            QMessageBox.warning(self, "Repaint", str(e))
+
+    # ---------- player ----------
+    def play_url(self, url):
+        if not (self.player and url):
+            return
+        if url.startswith("/"):
+            url = self.client.base + url
+        self.player.setSource(QUrl(url))
+        self.player.play()
+        self.pp.setText("||")
+
+    def play_sel(self):
+        t = self._track()
+        if t:
+            self.play_url(t.get("url", ""))
+
+    def toggle_play(self):
+        if not self.player:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+            self.pp.setText("▶")
+        else:
+            self.player.play()
+            self.pp.setText("||")
+
+    def _pos(self, ms):
+        if self.player and self.player.duration():
+            self.seek.blockSignals(True)
+            self.seek.setValue(int(ms * 100 / self.player.duration()))
+            self.seek.blockSignals(False)
+
+    def _dur(self, _ms):
+        pass
+
+    def _state(self, st):
+        self.pp.setText("||" if st == QMediaPlayer.PlayingState else "▶")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    app.setFont(QFont("Segoe UI", 10))
+    win = MainWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
