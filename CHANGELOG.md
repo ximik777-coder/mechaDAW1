@@ -2,6 +2,14 @@
 
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 
+## [Не издано] — Этап 17
+
+### Этап 17 — 🧱 Разнос studio.py на модули (слой audio/) + launcher --check + автосборка проекта
+- Новый модуль `audioops.py` (чистый numpy/soundfile, без FastAPI): soft_limit, trim_parasitic_tail, de_ess, smooth_seams, postprocess_audio, glue_chunks, _fit_sample_rate, детекторы (статтер/мёртвый кусок/повторы), waveform/spectrum. studio.py: 2775 → ~2300 строк, все имена сохранены (импорт из audioops) — API и тесты не сломаны.
+- `launcher.py --check`: теперь запускает глубокую диагностику `environment_check.run_checks()` (модули, VRAM, CUDA DLL, модели с хешами, порты, движки, Ollama) и печатает полный отчёт; результат влияет на итоговый RESULT.
+- Автосборка Song Project после генерации: супер-режим и обычный путь автоматически строят `output/projects/<id>/` (repaint — по-прежнему по кнопке).
+- +7 тестов (итого 143, все зелёные).
+
 ## [Не издано] — Этап 16
 
 ### Этап 16 — 📊 Benchmark Manager: замеры движка и QC-статистика

@@ -36,7 +36,7 @@ projects/<id>/
 - Сохранять музыкальный контекст: общий seed, seed куска, BPM, тональность, партитуру,
   текст секции, параметры генерации → точный repaint и воспроизводимость.
 - [x] Этап 13: `songproject.py` + `output/projects/<id>/` (project.json, lyrics, style, score.abc, song_plan.json, chunks/, versions/, reports/) + `GET/POST /api/tracks/{id}/project` + zip-download + кнопка «📁 Папка проекта».
-- [ ] Автосборка проекта после каждой генерации/repaint (сейчас — по кнопке).
+- [x] Автосборка проекта после генерации (супер и обычный путь; repaint — по кнопке).
 
 ## 4. 🔀 Repaint A/B-верстак ✅ (Этап 11)
 **Зачем**: repaint уже делает новый трек «(repaint N)», но сравнивать версии неудобно.
@@ -84,14 +84,17 @@ projects/<id>/
   «🩺 Диагностика» в десктопе. Проверяет: Python, модули, GPU/VRAM/драйвер, CUDA DLL,
   модели (по `models_manifest.json`, `--hash` — сверка sha256), порты 8087/8088/8089,
   health движков, Ollama. Каждая проверка даёт status + подсказку «fix».
-- [ ] Проброс env-check в `launcher.py --check` (переиспользовать общий модуль вместо дублей).
+- [x] Проброс env-check в `launcher.py --check`: глубокая диагностика через общий
+  `environment_check.run_checks()` + отчёт, результат влияет на итоговый RESULT.
 
-## 10. 🧱 Разделение studio.py на модули
+## 10. 🧱 Разделение studio.py на модули 🚧 (Этап 17: слой audio/)
 **Зачем**: бэкенд вырос (~2200 строк) — API, генерация, аудио и хранение в одном файле.
 Разделять постепенно, по одному слою за PR, с тестами на каждый перенос:
 `api/` (роуты) → `engines/` (yue2, acestep, sheetsage) → `audio/` (пайплайн, QC, ремонт) →
 `storage/` (SQLite) → `diagnostics/` (GPU, benchmark, env check).
-Приоритет низкий: работает — не трогаем, пока не понадобятся п.1–9.
+- [x] **Этап 17 (первый слой)**: DSP-пайплайн вынесен в `audioops.py` (limiting, trim, de-ess,
+  швы, склейка, ресемплинг, waveform/spectrum) — studio.py 2775 → ~2300 строк, имена сохранены.
+- [ ] Следующие слои: `engines.py` (yue2/acestep/sheetsage HTTP-клиенты), затем api/storage/diagnostics.
 
 ---
 
