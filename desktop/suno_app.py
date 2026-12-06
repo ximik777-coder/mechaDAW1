@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bridge import StudioClient, StudioError  # noqa: E402
 from theme import QSS, ACCENT  # noqa: E402
 from widgets import (GpuDashboard, MixerPanel, SpectrumView, TimelineWidget,
-                     TrackDelegate)  # noqa: E402
+                     TrackDelegate, EQCurve)  # noqa: E402
 from planner import parse_bpm  # noqa: E402
 from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QColor, QFont  # noqa: E402
@@ -318,6 +318,32 @@ class EffectsPanel(QWidget):
         lay.addWidget(t)
         self.spec = SpectrumView()
         lay.addWidget(self.spec, 1)
+        eq_title = QLabel("🎚 3-полосный EQ")
+        eq_title.setObjectName("muted")
+        lay.addWidget(eq_title)
+        self.eq_curve = EQCurve()
+        lay.addWidget(self.eq_curve)
+        eq_grid = QGridLayout()
+        self.eq_low = QSlider(Qt.Horizontal)
+        self.eq_low.setRange(-120, 120)
+        self.eq_mid = QSlider(Qt.Horizontal)
+        self.eq_mid.setRange(-120, 120)
+        self.eq_high = QSlider(Qt.Horizontal)
+        self.eq_high.setRange(-120, 120)
+        for sl in (self.eq_low, self.eq_mid, self.eq_high):
+            sl.setValue(0)
+        self.eq_lab = QLabel("Низ 0.0 / Mid 0.0 / Верх 0.0 dB")
+        self.eq_lab.setObjectName("muted")
+        for sl in (self.eq_low, self.eq_mid, self.eq_high):
+            sl.valueChanged.connect(self._eq_changed)
+        eq_grid.addWidget(QLabel("Низ"), 0, 0)
+        eq_grid.addWidget(self.eq_low, 0, 1)
+        eq_grid.addWidget(QLabel("Mid"), 1, 0)
+        eq_grid.addWidget(self.eq_mid, 1, 1)
+        eq_grid.addWidget(QLabel("Верх"), 2, 0)
+        eq_grid.addWidget(self.eq_high, 2, 1)
+        eq_grid.addWidget(self.eq_lab, 3, 0, 1, 2)
+        lay.addLayout(eq_grid)
         grid = QGridLayout()
         self.fade_in = QSlider(Qt.Horizontal)
         self.fade_in.setRange(0, 80)
@@ -338,7 +364,7 @@ class EffectsPanel(QWidget):
         grid.addWidget(self.fade_out, 1, 1)
         grid.addWidget(self.lab_out, 1, 2)
         lay.addLayout(grid)
-        self.apply_btn = QPushButton("🎚 Применить фейды (пересобрать)")
+        self.apply_btn = QPushButton("🎚 Применить эффекты (пересобрать)")
         self.apply_btn.clicked.connect(self.apply)
         lay.addWidget(self.apply_btn)
         hint = QLabel("Спектр финального WAV; фейды применяются при пересборке (создаётся новая версия)")
@@ -352,8 +378,23 @@ class EffectsPanel(QWidget):
         except Exception:
             self.spec.set_bands([])
 
+    def _eq_changed(self):
+        lo, mi, hi = self.eq_values()
+        self.eq_curve.set_gains(lo, mi, hi)
+        self.eq_lab.setText(f"Низ {lo:+.1f} / Mid {mi:+.1f} / Верх {hi:+.1f} dB")
+
+    def eq_values(self):
+        return (self.eq_low.value() / 10.0, self.eq_mid.value() / 10.0, self.eq_high.value() / 10.0)
+
+    def eq_dict(self):
+        lo, mi, hi = self.eq_values()
+        if abs(lo) < 1e-3 and abs(mi) < 1e-3 and abs(hi) < 1e-3:
+            return None
+        return {"low": lo, "mid": mi, "high": hi}
+
     def apply(self):
-        self.app.apply_fades(self.fade_in.value() / 10.0, self.fade_out.value() / 10.0)
+        self.app.apply_fades(self.fade_in.value() / 10.0, self.fade_out.value() / 10.0,
+                             self.eq_dict())
 
 
 class MainWindow(QMainWindow):
@@ -736,13 +777,14 @@ class MainWindow(QMainWindow):
         dlg = ScoreDialog(self, t)
         dlg.exec()
 
-    def apply_fades(self, fade_in, fade_out):
+    def apply_fades(self, fade_in, fade_out, eq=None):
         t = self._track()
         if not t:
             self.msg("Эффекты", "Сначала выбери трек в библиотеке.")
             return
-        if fade_in <= 0 and fade_out <= 0:
-            self.msg("Эффекты", "Оба фейда на нуле — менять нечего.")
+        eqd = eq or self.eff.eq_dict()
+        if fade_in <= 0 and fade_out <= 0 and not eqd:
+            self.msg("Эффекты", "Все эффекты на нуле — менять нечего.")
             return
         self.eff.apply_btn.setEnabled(False)
         QApplication.processEvents()
@@ -750,13 +792,14 @@ class MainWindow(QMainWindow):
             gains = self.mixer.gains()
             r = self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop),
                                     {k: v for k, v in gains.items() if abs(v - 1.0) > 1e-6},
-                                    fade_in=fade_in, fade_out=fade_out)
+                                    fade_in=fade_in, fade_out=fade_out, eq=eqd)
         except Exception as e:
             self.eff.apply_btn.setEnabled(True)
             QMessageBox.warning(self, "Эффекты", str(e))
             return
         self.eff.apply_btn.setEnabled(True)
-        self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s собрана.")
+        eq_txt = f", EQ {eqd['low']:+.1f}/{eqd['mid']:+.1f}/{eqd['high']:+.1f} dB" if eqd else ""
+        self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s{eq_txt} собрана.")
         self.refresh()
 
     def repaint_chunk(self, it):
