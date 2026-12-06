@@ -80,6 +80,12 @@ class StudioClient:
             body["eq"] = {k: float(v) for k, v in eq.items()}
         return self._req("POST", "/api/rebuild", body)
 
+    def repair_scan(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/repair")
+
+    def repair_apply(self, track_id, times):
+        return self._req("POST", f"/api/tracks/{track_id}/repair", {"times": list(times)})
+
     def repaint(self, track_id, chunk, seed=""):
         return self._req("POST", "/api/repaint",
                          {"track_id": track_id, "chunk": chunk, "seed": seed})

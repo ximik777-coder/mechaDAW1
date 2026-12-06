@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 import eq as _eq
+import repair as _repair
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
@@ -650,6 +651,81 @@ async def api_spectrum(track_id: str):
     fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
     bands = await asyncio.to_thread(_spectrum_bands, fpath, 48)
     return {"id": track_id, "bands": bands}
+
+def _track_audio_files(t):
+    """(label, basename) for the final WAV and every chunk WAV of a track."""
+    files = []
+    final = os.path.basename(str(t.get("url", "")))
+    if final and os.path.exists(os.path.join(OUTPUT_DIR, final)):
+        files.append(("final", final))
+    for c in (t.get("chunks") or []):
+        u = os.path.basename(str(c.get("url", "")))
+        raw = str(c.get("chunk", ""))
+        where = int(raw) if raw.lstrip("-").isdigit() else raw or "?"
+        if u and u != final and os.path.exists(os.path.join(OUTPUT_DIR, u)):
+            files.append((f"chunk {where}", u))
+    return files
+
+
+@app.get("/api/tracks/{track_id}/repair")
+async def api_repair_scan(track_id: str):
+    """Audio Repair Engine: detect clicks / clipping / dropouts with timestamps."""
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        raise HTTPException(status_code=404, detail="track not found")
+    results = []
+    for where, u in _track_audio_files(t):
+        try:
+            data, sr = sf.read(os.path.join(OUTPUT_DIR, u), always_2d=True)
+        except Exception:
+            continue
+        for issue in await asyncio.to_thread(_repair.scan, data, sr):
+            issue["where"] = str(where)
+            issue["file"] = u
+            results.append(issue)
+    return {"id": track_id, "issues": results[:200]}
+
+
+@app.post("/api/tracks/{track_id}/repair")
+async def api_repair_apply(track_id: str, body: dict):
+    """Declick the final WAV at the given times -> creates a new -vN version."""
+    times_raw = body.get("times") or []
+    try:
+        times = sorted({max(0.0, float(x)) for x in times_raw})
+    except Exception:
+        return {"ok": False, "error": "bad times"}
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    if not t:
+        return {"ok": False, "error": "track not found"}
+    fname = os.path.basename(str(t.get("url", "")))
+    fpath = os.path.join(OUTPUT_DIR, fname)
+    if not fname or not os.path.exists(fpath):
+        return {"ok": False, "error": "\u0444\u0430\u0439\u043b \u0444\u0438\u043d\u0430\u043b\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d"}
+    data, sr = sf.read(fpath, always_2d=True)
+    if not times:
+        return {"ok": False, "error": "\u043d\u0435\u0442 \u0434\u0435\u0444\u0435\u043a\u0442\u043e\u0432 \u0434\u043b\u044f \u043f\u043e\u0447\u0438\u043d\u043a\u0438"}
+    fixed = data
+    for tt in times:
+        fixed = await asyncio.to_thread(_repair.declick, fixed, sr, tt)
+    ver = int(t.get("version", 0) or 0) + 1
+    nname = f"{track_id}-v{ver}.wav"
+    while os.path.exists(os.path.join(OUTPUT_DIR, nname)):
+        ver += 1
+        nname = f"{track_id}-v{ver}.wav"
+    with open(os.path.join(OUTPUT_DIR, nname), "wb") as f:
+        sf.write(f, fixed, sr, format="WAV", subtype="FLOAT")
+    t["version"] = ver
+    t["filename"] = nname
+    t["url"] = f"/output/{nname}"
+    t["duration"] = int(round(sf.info(os.path.join(OUTPUT_DIR, nname)).duration))
+    rep = t.setdefault("repairs", [])
+    rep.append({"at": time.strftime("%H:%M"), "times": [round(x, 3) for x in times],
+                "file": nname})
+    save_tracks(tracks)
+    print(f"[Repair] {track_id}: declick x{len(times)} at {[round(x, 2) for x in times]} -> v{ver}")
+    return {"ok": True, "url": t["url"], "version": ver, "fixed": len(times)}
 
 def _spectrum_bands(fpath, bands=48):
     out = [0.0] * bands

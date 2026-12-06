@@ -257,6 +257,80 @@ class CreatePanel(QWidget):
             QMessageBox.warning(self, "AI", d.get("error", "Ollama не ответила"))
 
 
+class RepairDialog(QDialog):
+    """Audio Repair Engine: scan for clicks / clipping / dropouts, fix by button."""
+
+    TYPES = {"click": "щелчок", "clip": "клиппинг", "dropout": "провал"}
+
+    def __init__(self, app, track):
+        super().__init__(app)
+        self.app = app
+        self.track = track
+        self.issues = []
+        self.setWindowTitle(f"🩺 Диагностика аудио — {track.get('title', '')}")
+        self.resize(560, 460)
+        lay = QVBoxLayout(self)
+        self.info = QLabel("Сканирую финал и куски…")
+        self.info.setObjectName("muted")
+        lay.addWidget(self.info)
+        self.listw = QListWidget()
+        lay.addWidget(self.listw, 1)
+        self.hint = QLabel("Починка щелчков создаёт новую версию финала (старая остаётся).")
+        self.hint.setObjectName("muted")
+        lay.addWidget(self.hint)
+        row = QHBoxLayout()
+        self.fix_btn = QPushButton("🩹 Починить щелчки")
+        self.fix_btn.setObjectName("primary")
+        self.fix_btn.clicked.connect(self.fix)
+        self.fix_btn.setEnabled(False)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        row.addWidget(self.fix_btn)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._load()
+
+    def _load(self):
+        self.listw.clear()
+        try:
+            d = self.app.client.repair_scan(self.track["id"])
+            self.issues = d.get("issues") or []
+        except Exception as e:
+            self.info.setText(f"Ошибка сканирования: {e}")
+            return
+        for it in self.issues:
+            mm, ss = divmod(int(it["t"]), 60)
+            typ = self.TYPES.get(it["type"], it["type"])
+            item = QListWidgetItem(f"{mm}:{ss:02d} — {typ} (увер. {it.get('conf', 0):.0%}) [{it.get('where', '?')}]")
+            item.setData(Qt.UserRole, it)
+            color = {"click": "#f97316", "clip": "#ef4444", "dropout": "#eab308"}.get(it["type"], "#c8c8d0")
+            item.setForeground(QColor(color))
+            self.listw.addItem(item)
+        n = len(self.issues)
+        self.info.setText(f"Найдено дефектов: {n}" if n else "Дефектов не найдено — звук чистый ✅")
+        clicks = [it["t"] for it in self.issues if it["type"] == "click" and it.get("where") == "final"]
+        self.fix_btn.setEnabled(bool(clicks))
+        if n and not clicks:
+            self.hint.setText("Щелчков в финале нет; клиппинг/провалы чинятся repaint'ом куска (двойной клик в QC).")
+
+    def fix(self):
+        clicks = sorted({it["t"] for it in self.issues
+                         if it["type"] == "click" and it.get("where") == "final"})
+        if not clicks:
+            return
+        self.fix_btn.setEnabled(False)
+        QApplication.processEvents()
+        try:
+            r = self.app.client.repair_apply(self.track["id"], clicks)
+        except Exception as e:
+            self.fix_btn.setEnabled(True)
+            QMessageBox.warning(self, "Диагностика", str(e))
+            return
+        self.fix_btn.setEnabled(True)
+        self.app.msg("Диагностика", f"Починено щелчков: {r.get('fixed')} — версия v{r.get('version')}.")
+        self._load()
+
+
 class ScoreDialog(QDialog):
     """ABC score editor (YuE2-Studio style): read, fix notes, save, re-run."""
 
@@ -486,6 +560,9 @@ class MainWindow(QMainWindow):
         self.i_qc.itemDoubleClicked.connect(self.repaint_chunk)
         self.con = ConstructorPanel(self)
         self.eff = EffectsPanel(self)
+        self.repair_btn = QPushButton("🩺 Диагностика аудио")
+        self.repair_btn.setObjectName("ghost")
+        self.repair_btn.clicked.connect(self.open_repair)
         self.score_btn = QPushButton("🎼 Партитура (править ноты)")
         self.score_btn.setObjectName("ghost")
         self.score_btn.clicked.connect(self.open_score)
@@ -495,6 +572,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.i_lyr)
         rlay.addWidget(QLabel("QC кусков (двойной клик = repaint)"))
         rlay.addWidget(self.i_qc)
+        rlay.addWidget(self.repair_btn)
         rlay.addWidget(self.score_btn)
         rlay.addWidget(self.con, 1)
         rlay.addWidget(self.eff)
@@ -768,6 +846,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Скачать", "Сохранено: " + dest)
         except Exception as e:
             QMessageBox.warning(self, "Скачать", str(e))
+
+    def open_repair(self):
+        t = self._track()
+        if not t:
+            self.msg("Диагностика", "Сначала выбери трек в библиотеке.")
+            return
+        RepairDialog(self, t).exec()
 
     def open_score(self):
         t = self._track()
