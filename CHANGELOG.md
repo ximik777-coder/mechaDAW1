@@ -2,6 +2,14 @@
 
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 
+## [Не издано] — Этап 25
+
+### Этап 25 — 📦 SunoLocal.exe + иконка студии
+- Иконка студии: `assets/icon.png` (512×512) + `assets/icon.ico` (16–256, из Pro-артинки кибер-руки).
+- Иконка в окне и панели задач PySide6 (`desktop/suno_app.py: _app_icon_path + setWindowIcon`, работает и в frozen-сборке).
+- `build_exe.py` / `build_exe.bat`: сборка onefile `SunoLocal.exe` через PyInstaller — иконка exe, bundled `assets/`, hidden-imports десктопа, режимы launcher (`--desktop` через перезапуск себя с флагом `--qt-ui`).
+- README: иконка в шапке + раздел «SunoLocal.exe»; таблица архитектуры дополнена.
+
 ## [Не издано] — Этап 24.2
 
 ### Этап 24.2 — 📸 README: лицо Warm Kenny Pro

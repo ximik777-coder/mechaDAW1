@@ -473,7 +473,13 @@ def cmd_run(specs, desktop=False):
                 print(f"  [--] {spc['name']}: not healthy - continuing without it")
         desk = None
         if desktop:
-            if importlib.util.find_spec("PySide6"):
+            if getattr(sys, "frozen", False):
+                print("  [..] starting desktop UI (SunoLocal.exe)...")
+                desk = start_proc({"name": "Desktop UI", "port": 0, "path": "",
+                                   "required": True,
+                                   "cmd": [sys.executable, "--qt-ui"],
+                                   "cwd": BASE})
+            elif importlib.util.find_spec("PySide6"):
                 print("  [..] starting desktop UI...")
                 desk = start_proc({"name": "Desktop UI", "port": 0, "path": "",
                                    "required": True,
@@ -524,7 +530,19 @@ def cmd_run(specs, desktop=False):
     return 0
 
 
+def run_qt_ui():
+    try:
+        from desktop.suno_app import main as ui_main
+    except ImportError as e:
+        print(f"[!!] PySide6 UI is not available in this build: {e}")
+        return 1
+    return ui_main() or 0
+
+
 def main(argv=None):
+    if "--qt-ui" in (argv if argv is not None else sys.argv[1:]):
+        rest = [x for x in (argv if argv is not None else sys.argv[1:]) if x != "--qt-ui"]
+        return run_qt_ui() if not rest else main(rest)
     ap = argparse.ArgumentParser(description="Suno Local Desktop Launcher")
     ap.add_argument("--check", action="store_true", help="environment check only, do not start")
     ap.add_argument("--stop", action="store_true", help="stop running engines/studio")
