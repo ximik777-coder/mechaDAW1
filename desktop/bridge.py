@@ -111,9 +111,19 @@ class StudioClient:
     def profiles_set(self, name):
         return self._req("POST", "/api/profiles", {"name": name})
 
-    def repaint(self, track_id, chunk, seed=""):
+    def repaint(self, track_id, chunk, seed="", lyrics="", abc=""):
         return self._req("POST", "/api/repaint",
-                         {"track_id": track_id, "chunk": chunk, "seed": seed})
+                         {"track_id": track_id, "chunk": chunk, "seed": seed,
+                          "lyrics": lyrics, "abc": abc})
+
+    def engine_maxseq(self, value):
+        """Hot-switch the yue --max-seq context window (engine restarts)."""
+        old = self.timeout
+        self.timeout = 330
+        try:
+            return self._req("POST", "/api/engine/maxseq", {"value": int(value)})
+        finally:
+            self.timeout = old
 
     def cancel(self, job_id):
         return self._req("POST", f"/api/cancel/{job_id}")

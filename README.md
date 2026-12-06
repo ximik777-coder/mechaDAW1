@@ -133,6 +133,7 @@ YuE2 поёт поверх (cover-режим ABC). Транскрибёр `Sheet
 | `OLLAMA_MODEL` | `llama3.2` | модель для AI-текста |
 | `STUDIO_NO_BROWSER` | — | не открывать браузер при старте |
 | `MM_BASE` / `MM_SYNTH_PATH` | `http://127.0.0.1:8090` / `/synth` | адрес третьего движка MiniMax (audio.cpp) |
+| `YUE_MAX_SEQ` | Контекстное окно движка `--max-seq` (по умолчанию 12288). Менять можно и на лету: кнопка «📏 max-seq» в десктопе или `POST /api/engine/maxseq`. Больше = длиннее куски, но больше VRAM. |
 | `MINIMAX_MODEL` | `MiniMax-Music3-7B-Q8_0.gguf` | файл модели в `minimax/models/` |
 
 ## ❓ Troubleshooting
