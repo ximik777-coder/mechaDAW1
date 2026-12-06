@@ -63,10 +63,10 @@ QMainWindow, QDialog, QWidget {{
 }}
 QSplitter::handle {{ background:{LINE}; width:2px; }}
 QGroupBox {{
-    border:1px solid {LINE}; border-radius:9px; margin-top:12px;
-    padding:9px 7px 7px; background:{PANEL};
+    border:1px solid {LINE}; border-radius:8px; margin-top:14px;
+    padding:10px 8px 8px; background:{PANEL};
 }}
-QGroupBox::title {{ subcontrol-origin:margin; left:12px; color:{MUTED}; font-weight:600; }}
+QGroupBox::title {{ subcontrol-origin:margin; left:12px; color:{ACCENT}; font-weight:700; }}
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {{
     background:{FIELD}; border:1px solid {LINE}; border-radius:6px;
     padding:6px; selection-background-color:{ACCENT}; color:{TEXT};
@@ -80,8 +80,11 @@ QListWidget, QTableWidget {{
     background:{FIELD}; border:1px solid {LINE}; border-radius:7px;
     gridline-color:{LINE}; alternate-background-color:{BG_ALT};
 }}
-QListWidget::item {{ padding:6px; border-radius:5px; }}
-QListWidget::item:selected {{ background:#34271f; color:{TEXT}; }}
+QListWidget::item {{
+    padding:8px 10px; border-radius:5px; border-bottom:1px solid {LINE};
+    border-left:3px solid transparent;
+}}
+QListWidget::item:selected {{ background:#34271f; color:{TEXT}; border-left:3px solid {ACCENT}; }}
 QListWidget::item:hover {{ background:#232830; }}
 QHeaderView::section {{
     background:{PANEL}; color:{MUTED}; border:0; border-bottom:1px solid {LINE};

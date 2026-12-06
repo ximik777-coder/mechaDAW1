@@ -760,6 +760,7 @@ class MainWindow(QMainWindow):
         self.timeline_w.on_play_chunk = self.play_url
         self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
         self.timeline_w.on_repaint = lambda c: self.repaint_chunk_no(c.get("chunk"))
+        self.timeline_w.on_repaint_chunk = self.timeline_w.on_repaint
 
         # --- hub: big buttons ---
         grid = QGridLayout()
@@ -784,7 +785,8 @@ class MainWindow(QMainWindow):
         self.pp = QPushButton("▶")
         self.pp.setFixedWidth(44)
         self.pp.clicked.connect(self.toggle_play)
-        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.toggle_play)
+        QShortcut(QKeySequence("Ctrl+Space"), self, activated=self.toggle_play)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=self.repaint_selected)
         self.p_title = QLabel("Нет трека")
         self.p_time = QLabel("0:00 / 0:00")
         self.p_time.setObjectName("muted")
@@ -1259,6 +1261,11 @@ class MainWindow(QMainWindow):
         eq_txt = f", EQ {eqd['low']:+.1f}/{eqd['mid']:+.1f}/{eqd['high']:+.1f} dB" if eqd else ""
         self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s{eq_txt} собрана.")
         self.refresh()
+
+    def repaint_selected(self):
+        it = self.i_qc.currentItem()
+        if it is not None:
+            self.repaint_chunk(it)
 
     def repaint_chunk_no(self, no):
         t = self._track()

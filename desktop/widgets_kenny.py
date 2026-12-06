@@ -18,7 +18,7 @@ def _clamp(value, lo, hi):
 class SectionTimelineWidget(QWidget):
     """Cached chunk-wave arrangement; chunk records: start,dur,tag,peaks,url."""
 
-    def __init__(self, parent=None, bpm=124.0, on_seek=None, on_play_chunk=None):
+    def __init__(self, parent=None, bpm=124.0, on_seek=None, on_play_chunk=None, on_repaint_chunk=None):
         super().__init__(parent)
         self.chunks = []
         self.bpm = max(30.0, float(bpm))
@@ -28,6 +28,7 @@ class SectionTimelineWidget(QWidget):
         self.on_seek = on_seek
         self.on_play_chunk = on_play_chunk
         self.on_repaint = None
+        self.on_repaint_chunk = on_repaint_chunk
         self._wave_cache = QPixmap()
         self._cache_key = None
         self.setMinimumSize(320, 170)
@@ -64,7 +65,7 @@ class SectionTimelineWidget(QWidget):
         p.setPen(QPen(QColor(LINE), 1))
         beat_s = 60.0 / self.bpm
         bar_s = beat_s * 4
-        max_sec = max(30.0, self.width() / (8 * self.zoom))
+        max_sec = max(30.0, (self.width() + self.scroll_px) / (8 * self.zoom))
         t = 0.0
         while t <= max_sec + bar_s:
             x = self._x(t)
@@ -144,8 +145,10 @@ class SectionTimelineWidget(QWidget):
                 chosen = menu.exec(ev.globalPosition().toPoint())
                 if chosen == play and self.on_play_chunk:
                     self.on_play_chunk(c.get("url", ""))
-                elif chosen == repaint and self.on_repaint:
-                    self.on_repaint(c)
+                elif chosen == repaint:
+                    cb = self.on_repaint_chunk or self.on_repaint
+                    if cb:
+                        cb(c)
                 elif chosen == copy_url:
                     from PySide6.QtWidgets import QApplication
                     QApplication.clipboard().setText(str(c.get("url", "")))
@@ -179,7 +182,7 @@ class SectionTimelineWidget(QWidget):
 class GradientMixerWidget(QWidget):
     """Vertical 0..2x fader, meter/peak hold, M/S controls and mouse gestures."""
 
-    def __init__(self, label="YuE2 Vocal", parent=None, value=1.0, on_change=None):
+    def __init__(self, label="YuE2 Vocal", parent=None, value=1.0, on_change=None, on_mute=None, on_solo=None):
         super().__init__(parent)
         self.label = label
         self.value = _clamp(float(value), 0.0, 2.0)
@@ -188,6 +191,8 @@ class GradientMixerWidget(QWidget):
         self.solo = False
         self.level = 0.0
         self.peak_hold = 0.0
+        self.on_mute = on_mute
+        self.on_solo = on_solo
         self.setMinimumSize(92, 250)
         self.setToolTip("Тяни фейдер • колесо = точная подстройка • двойной клик = сброс 1.00x")
 
@@ -263,8 +268,12 @@ class GradientMixerWidget(QWidget):
             if ev.position().y() > self.height() - 28:
                 if ev.position().x() < 46:
                     self.muted = not self.muted
+                    if self.on_mute:
+                        self.on_mute(self.muted)
                 else:
                     self.solo = not self.solo
+                    if self.on_solo:
+                        self.on_solo(self.solo)
                 self.update()
             else:
                 self.mouseMoveEvent(ev)
@@ -319,7 +328,7 @@ class ArcGaugeWidget(QWidget):
         label = self.text_override if self.text_override is not None else f"{self.value:.0f}{self.unit}"
         p.setPen(QColor(TEXT))
         p.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        p.drawText(rect, Qt.AlignCenter, label if self.show_value else "—")
+        p.drawText(rect, Qt.AlignCenter, label if self.show_value else "n/a")
         p.setPen(QColor(MUTED))
         p.setFont(QFont("Segoe UI", 8))
         p.drawText(QRectF(0, self.height() - 22, self.width(), 14), Qt.AlignCenter, self.title)
