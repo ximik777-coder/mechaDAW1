@@ -214,6 +214,53 @@ ACTIVE_JOBS = {}
 _CURRENT_JOB = list()
 _GLOBAL_LOG = list()
 
+import sqlite3
+JOBS_DB = os.path.join(OUTPUT_DIR, "jobs.db")
+
+def _jobs_db():
+    con = sqlite3.connect(JOBS_DB)
+    con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT, updated REAL)")
+    return con
+
+def _jobs_snapshot():
+    """Persist ACTIVE_JOBS to SQLite so the queue survives a studio restart."""
+    try:
+        with _jobs_db() as con:
+            now = time.time()
+            for jid, j in list(ACTIVE_JOBS.items()):
+                slim = {k: v for k, v in j.items() if k != "log"}
+                con.execute("INSERT OR REPLACE INTO jobs (id, data, updated) VALUES (?,?,?)",
+                            (jid, json.dumps(slim, ensure_ascii=False), now))
+            for (jid,) in con.execute("SELECT id FROM jobs").fetchall():
+                if jid not in ACTIVE_JOBS:
+                    con.execute("DELETE FROM jobs WHERE id=?", (jid,))
+    except Exception as e:
+        print(f"[Jobs warn] snapshot: {e}")
+
+def _jobs_restore():
+    """On startup: unfinished jobs from the previous run become 'Прервано'."""
+    try:
+        with _jobs_db() as con:
+            rows = con.execute("SELECT id, data FROM jobs").fetchall()
+            con.execute("DELETE FROM jobs")
+        for jid, raw in rows:
+            try:
+                j = json.loads(raw)
+            except Exception:
+                continue
+            j["stage"] = "Прервано перезапуском студии"
+            j["failed_at"] = time.time()
+            ACTIVE_JOBS[jid] = j
+        if rows:
+            print(f"[Jobs] restored {len(rows)} interrupted job(s) as 'Прервано'")
+    except Exception as e:
+        print(f"[Jobs warn] restore: {e}")
+
+async def _jobs_persist_loop():
+    while True:
+        await asyncio.sleep(4)
+        await asyncio.to_thread(_jobs_snapshot)
+
 class _Tee:
     def write(self, s):
         try:
@@ -465,31 +512,13 @@ def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
             audio_bytes = bytes(b)
         data, sr = sf.read(io.BytesIO(audio_bytes), always_2d=True)
         data = trim_parasitic_tail(data, sr)
-        n_seams = 0  # full-track seam scan disabled: RMS jumps are musical accents, not seams
-        rms = np.sqrt(np.mean(data**2, axis=1))
-        step = int(0.5 * sr)
-        scan_interval = int(5.0 * sr)
-        for i in range(scan_interval, len(data) - int(2.2 * sr), scan_interval):
-            prev_e = np.mean(rms[i - step:i])
-            curr_e = np.mean(rms[i + int(0.15 * sr):i + step + int(0.15 * sr)])
-            if prev_e > 0.06 and curr_e < prev_e * 0.35:
-                tail_len = int(2.0 * sr)
-                pre = data[i - int(0.45 * sr):i]
-                pp = np.concatenate([pre, pre[::-1]], axis=0)
-                tail = np.tile(pp, (int(tail_len / len(pp)) + 1, 1))[:tail_len]
-                k = np.ones(10) / 10.0
-                for ch in range(data.shape[1]):
-                    tail[:, ch] = np.convolve(tail[:, ch], k, mode="same")
-                env = np.exp(-np.linspace(0, 4.8, tail_len))[:, None]
-                data[i:i + tail_len] = data[i:i + tail_len] + tail * env * 0.48
-
+        # Artificial mirror-tile tail removed: repeated pre-tail audio sounded
+        # unnatural; a clean fade is the honest way to end a track.
         fade_len = min(int(3.5 * sr), len(data) // 4)
         if fade_len > 0:
             data[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)[:, None]
 
         data = soft_limit(de_ess(data, sr))
-        if n_seams:
-            print(f"[Postprocess] smoothed seams: {n_seams}")
 
         buf = io.BytesIO()
         if ext == "wav":
@@ -669,7 +698,7 @@ async def api_rebuild(body: dict):
     bpm = _parse_bpm(t.get("style", ""), abc)
     xf = 0.6 if abc else 0.4
     glued = await asyncio.to_thread(glue_chunks, bufs, sr_ref, xf, bpm)
-    glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+    glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
     glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
     glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
     glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
@@ -927,6 +956,45 @@ def _chunk_is_dead(data, sr) -> bool:
     tail_rms = float(np.sqrt(np.mean(tail**2)))
     return tail_rms > 0.6 * float(np.max(env))
 
+def _detect_stutter(data, sr, min_run_s=0.5, min_rms=0.004):
+    """QC hint: 'stuck sample' stutter - a short fragment repeats
+    sample-identically for > min_run_s. Sliding 0.5 s windows: FFT
+    autocorrelation finds a repeat period (5..160 ms, corr > 0.995), then a
+    sample-exactness residual (mean |x[t+L]-x[t]| < 3e-4) verifies it - a
+    residual sustained tones never pass. Never auto-fixes. Returns up to 6
+    timestamps (seconds)."""
+    if data.ndim == 1:
+        data = data[:, None]
+    mono = data.mean(axis=1).astype(np.float64)
+    W = int(0.5 * sr)
+    H = W // 2
+    if len(mono) < W + int(min_run_s * sr):
+        return []
+    lag_lo, lag_hi = max(2, int(0.005 * sr)), min(W - 2, int(0.16 * sr))
+    nfft = 1 << (2 * W - 1).bit_length()
+    flags = list()
+    for s in range(0, len(mono) - W + 1, H):
+        seg = mono[s:s + W]
+        if float(np.sqrt(np.mean(seg ** 2))) < min_rms:
+            continue
+        seg0 = seg - seg.mean()
+        F = np.fft.rfft(seg0, nfft)
+        ac = np.fft.irfft(F * np.conj(F))[:W]
+        lags = np.arange(lag_lo, lag_hi)
+        cc = ac[lags] / (W - lags) * (W / (ac[0] + 1e-12))
+        k = int(np.argmax(cc)) + lag_lo
+        if cc[k - lag_lo] > 0.995 and float(np.mean(np.abs(seg[k:] - seg[:-k]))) < 3e-4:
+            flags.append(s)
+    times, i = list(), 0
+    while i < len(flags):
+        j = i
+        while j + 1 < len(flags) and flags[j + 1] - flags[j] <= H:
+            j += 1
+        if (flags[j] - flags[i]) / sr + W / sr >= min_run_s:
+            times.append(round((flags[i] + flags[j] + W) / 2.0 / sr, 1))
+        i = j + 1
+    return times[:6]
+
 def _trim_loop_tail(data, sr):
     env = _rms_env(data, sr, 0.1)
     n = len(env)
@@ -958,7 +1026,11 @@ def _final_fade(data, sr, dur=2.0):
     out[-n:] *= np.linspace(1.0, 0.0, n)[:, None]
     return out
 
-def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
+def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03, bpm=120.0):
+    """Gentle silence compression: only long quiet runs (> max_gap) are
+    shortened, from the middle of the run, on the eighth-note beat grid, on
+    zero crossings, joined with equal-power 40 ms fades. Pauses under max_gap,
+    reverb tails and musical rests are never touched."""
     if data.ndim == 1:
         data = data[:, None]
     mono = data.mean(axis=1)
@@ -969,6 +1041,21 @@ def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
     env = np.sqrt((mono[:n * win].reshape(n, win) ** 2).mean(axis=1))
     thr = max(rel * float(np.percentile(env, 95)), 1e-4)
     quiet = env < thr
+    beat = 60.0 / max(30.0, float(bpm)) / 2.0
+    grid = max(2.0, beat * sr)
+    keep = max(grid, int(max_gap / beat) * grid)
+    xf = max(1, int(0.04 * sr))
+    edge = max(xf + 1, int(0.05 * sr))
+
+    def _zc(x):
+        x = int(x)
+        lo, hi = max(1, x - 200), min(len(mono) - 2, x + 200)
+        if hi - lo < 4:
+            return x
+        seg = mono[lo:hi]
+        zc = np.where(np.diff(np.signbit(seg)))[0]
+        return lo + int(zc[np.argmin(np.abs(zc - (x - lo)))]) if len(zc) else x
+
     cuts = list()
     i = 0
     while i < n:
@@ -977,37 +1064,40 @@ def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03):
             while j < n and quiet[j]:
                 j += 1
             run = (j - i) * win
-            if run > max_gap * sr:
-                cut = int(run - max_gap * sr)
-                start = i * win + int(max_gap * sr) // 2
-                cuts.append((start, start + cut))
+            if run > keep + 2 * win:
+                remove = int((run - keep) / grid) * grid
+                if remove >= grid:
+                    a = int(round((i * win + keep / 2) / grid)) * grid
+                    b = a + remove
+                    if a > edge and b < len(data) - edge and b - a > 2 * xf:
+                        cuts.append((_zc(a), _zc(b)))
             i = j
         else:
             i += 1
-    edge = max(1, int(0.02 * sr))
-    xf = max(1, int(0.01 * sr))
-    cuts = [(a, b) for a, b in cuts if b > a + 2 * edge and b < len(data)]
+    cuts = cuts[:16]
+    if not cuts:
+        return data
+    cuts = [(a, b) for a, b in cuts if b > a + 2 * xf]
     if not cuts:
         return data
     segs, junctions, prev, pos = list(), list(), 0, 0
     for a, b in cuts:
-        a2 = min(max(a, edge), len(data) - edge)
-        b2 = min(len(data), max(a2 + edge, b))
-        left = data[prev:a2]
+        left = data[prev:a]
         segs.append(left)
         pos += len(left)
         junctions.append(pos)
-        prev = b2
+        prev = b
     segs.append(data[prev:])
     glued = np.concatenate(segs, axis=0)
     for p in junctions:
         fo = min(xf, p)
         if fo > 0:
-            glued[p - fo:p] *= np.linspace(1.0, 0.0, fo)[:, None]
+            glued[p - fo:p] *= np.cos(np.linspace(0.0, np.pi / 2, fo))[:, None]
         fi = min(xf, len(glued) - p)
         if fi > 0:
-            glued[p:p + fi] *= np.linspace(0.0, 1.0, fi)[:, None]
-    print(f"[Postprocess] silence gaps compressed: {len(cuts)} splice(s), {int(sum(b - a for a, b in cuts) / sr)}s removed, fade-joined")
+            glued[p:p + fi] *= np.sin(np.linspace(0.0, np.pi / 2, fi))[:, None]
+    print(f"[Postprocess] silence gaps compressed: {len(cuts)} splice(s) on beat grid "
+          f"({beat:.2f}s), {int(sum(b - a for a, b in cuts) / sr)}s removed, equal-power fade-joined")
     return glued
 
 def _split_long_sections(sections, style, max_lines=4):
@@ -1067,12 +1157,35 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
     return out
 
 def _fit_sample_rate(data, sr, target_sr):
+    """Band-limited resampler (windowed-sinc, Kaiser 8.6), anti-aliased on
+    downscale, unity DC gain. Replaces linear interpolation (no aliasing,
+    true duration)."""
     if sr == target_sr:
         return data, sr
-    n = int(len(data) * target_sr / sr)
-    idx = np.linspace(0.0, len(data) - 1, n)
-    cols = [np.interp(idx, np.arange(len(data)), data[:, c]) for c in range(data.shape[1])]
-    return np.stack(cols, axis=1), target_sr
+    if data.ndim == 1:
+        data = data[:, None]
+    src = data.astype(np.float64)
+    n = len(src)
+    ratio = target_sr / float(sr)
+    n_out = max(1, int(round(n * ratio)))
+    cut = min(1.0, ratio) * 0.94
+    half = max(8, int(round(16.0 / max(min(1.0, ratio), 0.125))))
+    taps = np.arange(-half, half + 1, dtype=np.int64)
+    win = np.kaiser(2 * half + 1, 8.6)
+    step = sr / float(target_sr)
+    out = np.empty((n_out, src.shape[1]), dtype=np.float32)
+    blk = 1 << 15
+    for s in range(0, n_out, blk):
+        e = min(n_out, s + blk)
+        t = np.arange(s, e, dtype=np.float64) * step
+        i0 = np.floor(t).astype(np.int64)
+        frac = t - i0
+        idx = np.clip(i0[:, None] + taps[None, :], 0, n - 1)
+        k = taps[None, :].astype(np.float64) - frac[:, None]
+        h = np.sinc(cut * k) * cut * win[None, :]
+        h /= h.sum(axis=1, keepdims=True)
+        out[s:e] = np.einsum("bkc,bk->bc", src[idx], h).astype(np.float32)
+    return out, target_sr
 
 async def _yue_synth(session, payload):
     await _vram_guard("yue synth")
@@ -1553,7 +1666,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
             print(f"[Super] glued {len(chunks)} chunks, {len(chunks) - 1} beat-aligned crossfade seam(s) at real boundaries only")
-            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
             glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
@@ -1568,6 +1681,12 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 cfname = f"{tid}-chunk{q['chunk']}.wav"
                 with open(os.path.join(OUTPUT_DIR, cfname), "wb") as f:
                     sf.write(f, d, sr_ref, format="WAV", subtype="FLOAT")
+                st = await asyncio.to_thread(_detect_stutter, d, sr_ref)
+                if st:
+                    q["stutter"] = st
+                    q["why"] = (q.get("why", "ok") + "; " if q.get("why", "ok") != "ok" else "") \
+                        + "статтер@" + ",".join(f"{t:.1f}s" for t in st)
+                    print(f"[QC] chunk {q['chunk']}: possible stutter at {st}s")
                 chunk_files.append({"tag": q["tag"], "url": f"/output/{cfname}", "chunk": q["chunk"]})
             if abc_score:
                 chunk_files.insert(0, {"tag": "\U0001f3bc \u041f\u0430\u0440\u0442\u0438\u0442\u0443\u0440\u0430", "url": f"/output/{local_id}-score.abc"})
@@ -1671,7 +1790,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed):
             if not buffers or new_chunk is None:
                 raise RuntimeError("нет кусков для склейки")
             glued = await asyncio.to_thread(glue_chunks, buffers, sr_ref, 0.4, bpm)
-            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref)
+            glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
             glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
@@ -1816,9 +1935,17 @@ async def _run_job(local_id, title, payload):
 @app.post("/api/generate")
 async def generate_song(request: Request):
     body = await request.json()
-    title = (body.get("title") or "").strip() or "Без названия"
-    style = _expand_style((body.get("style") or "").strip())
-    lyrics = (body.get("lyrics") or "").strip()
+
+    def _num(v, lo, hi, dflt):
+        try:
+            return max(lo, min(hi, float(v)))
+        except Exception:
+            return float(dflt)
+
+    title = ((body.get("title") or "").strip() or "Без названия")[:200]
+    style = _expand_style((body.get("style") or "").strip())[:2000]
+    lyrics = ((body.get("lyrics") or "").strip())[:20000]
+    abc_in = ((body.get("abc") or "").strip())[:40000]
     if body.get("instrumental"):
         lyrics = "[Instrumental]"
     elif not lyrics:
@@ -1827,7 +1954,7 @@ async def generate_song(request: Request):
     if not body.get("instrumental"):
         if "[Fade Out]" not in lyrics and "[End]" not in lyrics:
             lyrics = lyrics + "\n[Fade Out]\n[End]"
-    req_dur = float(body.get("duration", 240))
+    req_dur = _num(body.get("duration", 240), 10.0, 600.0, 240.0)
     if body.get("auto_duration", True) and not body.get("instrumental"):
         req_dur = section_duration("", lyrics, _plan_bpm(style), first=True,
                                    floor=60.0, cap=300.0, first_base=11.0, base=11.0)
@@ -1842,26 +1969,24 @@ async def generate_song(request: Request):
         "lyrics": lyrics,
         "cot": "full",
         "duration": req_dur,
-        "steps": int(body.get("steps", 48)),
-        "lm_batch_size": int(body.get("batch_size", 1)),
+        "steps": int(_num(body.get("steps", 48), 8, 128, 48)),
+        "lm_batch_size": int(_num(body.get("batch_size", 1), 1, 2, 1)),
         "synth_batch_size": 1,
-        "output_format": body.get("output_format", "wav32"),
+        "output_format": body.get("output_format", "wav32")
+                          if body.get("output_format") in ("mp3", "wav16", "wav24", "wav32") else "wav32",
     }
-    try:
-        seed = int(body.get("seed") or 0)
-    except Exception:
-        seed = 0
+    seed = int(_num(body.get("seed") or 0, 0, 2**31 - 1, 0))
     if seed > 0:
         payload["seed"] = seed
         payload["lm_seed"] = seed
-    if (body.get("abc") or "").strip():
-        payload["abc"] = body["abc"].strip()
+    if abc_in:
+        payload["abc"] = abc_in
     if body.get("semantic_tokens"):
-        payload["semantic_tokens"] = body["semantic_tokens"]
+        payload["semantic_tokens"] = str(body["semantic_tokens"])[:200000]
     if body.get("source_tokens"):
-        payload["source_tokens"] = body["source_tokens"]
-        payload["source_start"] = float(body.get("source_start", 0))
-        payload["source_end"] = float(body.get("source_end", -1))
+        payload["source_tokens"] = str(body["source_tokens"])[:200000]
+        payload["source_start"] = _num(body.get("source_start", 0), 0.0, 600.0, 0.0)
+        payload["source_end"] = _num(body.get("source_end", -1), -1.0, 600.0, -1.0)
 
     local_id = uuid.uuid4().hex[:8]
     asyncio.create_task(_run_job(local_id, title, payload))
@@ -2137,6 +2262,11 @@ async def api_sysload():
         "gpu": int(gpu) if gpu is not None else None,
         "vram": {"used_gb": round(vram[0] / 1024, 1), "total_gb": round(vram[1] / 1024, 1), "pct": round(vram[0] * 100.0 / vram[1])} if vram else None,
     }
+
+@app.on_event("startup")
+async def _startup_jobs():
+    await asyncio.to_thread(_jobs_restore)
+    asyncio.create_task(_jobs_persist_loop())
 
 def open_browser():
     if os.environ.get("STUDIO_NO_BROWSER"):

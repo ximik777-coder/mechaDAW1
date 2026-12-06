@@ -11,9 +11,13 @@ Usage:
 """
 
 import argparse
+import hashlib
+import json
 import os
 import urllib.request
 import zipfile
+
+MANIFEST_FILE = "models_manifest.json"
 
 os.makedirs("engine_win", exist_ok=True)
 os.makedirs("models", exist_ok=True)
@@ -58,13 +62,68 @@ ACE_MODELS = [
 ]
 
 
+def sha256_of(path, buf=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(buf)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+def _manifest_load():
+    try:
+        with open(MANIFEST_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _manifest_save(m):
+    tmp = MANIFEST_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=2, sort_keys=True)
+    os.replace(tmp, MANIFEST_FILE)
+
 def fetch(url, dest):
+    """Download with sha256 manifest: expected hash is verified on re-download,
+    existing files are hash-checked (or baselined on the first run)."""
+    man = _manifest_load()
+    want = man.get(dest)
     if os.path.exists(dest) and os.path.getsize(dest) > 10000:
-        print(f"[Already downloaded] {dest}")
-        return
+        if want:
+            print(f"[Check] {dest}: sha256 ...", end=" ", flush=True)
+            if sha256_of(dest) == want:
+                print("ok")
+                return
+            print("MISMATCH - re-downloading")
+        else:
+            print(f"[Already downloaded] {dest} - recording sha256 baseline")
+            man[dest] = sha256_of(dest)
+            _manifest_save(man)
+            return
     print(f"[Downloading] {dest} ...")
-    urllib.request.urlretrieve(url, dest)
-    print(f"[Done] {dest} ({round(os.path.getsize(dest)/1024/1024, 1)} MB)")
+    tmp = dest + ".part"
+    urllib.request.urlretrieve(url, tmp)
+    digest = sha256_of(tmp)
+    if want and digest != want:
+        os.remove(tmp)
+        raise RuntimeError(f"sha256 mismatch for {dest}: got {digest}, expected {want} "
+                           f"(upstream file changed? delete {MANIFEST_FILE} to re-baseline)")
+    os.replace(tmp, dest)
+    man[dest] = digest
+    _manifest_save(man)
+    print(f"[Done] {dest} ({round(os.path.getsize(dest)/1024/1024, 1)} MB, sha256 ok)")
+
+def safe_extract(zf, dest):
+    """extractall that refuses absolute paths / traversal outside dest."""
+    base = os.path.abspath(dest)
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/").lstrip("/")
+        target = os.path.abspath(os.path.join(base, name))
+        if not target.startswith(base + os.sep) and target != base:
+            raise RuntimeError(f"unsafe zip entry: {info.filename}")
+    zf.extractall(dest)
 
 
 def main():
@@ -77,7 +136,7 @@ def main():
         fetch(url, dest)
 
     with zipfile.ZipFile("engine_win/yue2-cpp-windows.zip", "r") as z:
-        z.extractall("engine_win")
+        safe_extract(z, "engine_win")
     print("Engine package extracted to engine_win!")
 
     if not a.ace:
