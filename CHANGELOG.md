@@ -2,6 +2,14 @@
 
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 
+## [Не издано] — Этап 24.2
+
+### Этап 24.2 — 📸 README: лицо Warm Kenny Pro
+- Убран устаревший скриншот `docs/screenshots/studio.png`.
+- Новые иллюстрации из Pro Studio Pack: DAW-мокап (герой), Gold Compute Dashboard, кит компонентов (`docs/screenshots/kenny_daw.png`, `kenny_gpu.png`, `kenny_kit.png`).
+- Раздел DAW-оболочки переписан под Warm Kenny Pro: кенни-таймлайн (QC-бейджи REF OK/STUTTER/FALLBACK, зум Ctrl+колесо, правый клик → слушать/repaint/копировать URL), дуговые гейджи со спарклайнами, хоткеи Ctrl+Space / Ctrl+R, виджеты кита.
+- Таблица архитектуры дополнена `desktop/widgets_kenny.py` и `desktop/theme.py`; дорожная карта — пункт 14 (Этапы 24/24.1).
+
 ## [Не издано] — Этап 24.1
 
 ### Этап 24.1 — 🔧 Warm Kenny Pro: хирургическая полировка
