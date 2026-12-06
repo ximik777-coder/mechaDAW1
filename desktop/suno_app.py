@@ -10,6 +10,7 @@ Requires:  pip install PySide6
 """
 
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -685,6 +686,9 @@ class MainWindow(QMainWindow):
         self.score_btn = QPushButton("🎼 Партитура (править ноты)")
         self.score_btn.setObjectName("ghost")
         self.score_btn.clicked.connect(self.open_score)
+        self.proj_btn = QPushButton("📁 Папка проекта")
+        self.proj_btn.setObjectName("ghost")
+        self.proj_btn.clicked.connect(self.open_project)
         rlay.addWidget(self.i_title)
         rlay.addWidget(self.i_style)
         rlay.addWidget(QLabel("Текст"))
@@ -694,6 +698,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.repair_btn)
         rlay.addWidget(self.ab_btn)
         rlay.addWidget(self.score_btn)
+        rlay.addWidget(self.proj_btn)
         rlay.addWidget(self.con, 1)
         rlay.addWidget(self.eff)
         split.addWidget(right)
@@ -1003,6 +1008,29 @@ class MainWindow(QMainWindow):
             self.msg("Профиль", f"Активен: {name} (кап кусков и резерв VRAM обновлены)")
         else:
             QMessageBox.warning(self, "Профиль", d.get("error", "ошибка"))
+
+    def open_project(self):
+        t = self._track()
+        if not t:
+            self.msg("Папка проекта", "Сначала выбери трек в библиотеке.")
+            return
+        try:
+            d = self.client.project_build(t["id"])
+        except Exception as e:
+            QMessageBox.warning(self, "Папка проекта", str(e))
+            return
+        path = d.get("path", "")
+        if path and os.path.isdir(path):
+            try:
+                if os.name == "nt":
+                    os.startfile(path)  # noqa: S606
+                else:
+                    subprocess.Popen(["xdg-open", path])
+            except Exception:
+                pass
+            self.msg("Папка проекта", f"Проект собран: {len(d.get('files') or [])} файлов\n{path}")
+        else:
+            QMessageBox.warning(self, "Папка проекта", "Папка проекта не создана")
 
     def open_ab(self):
         t = self._track()

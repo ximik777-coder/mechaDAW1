@@ -93,6 +93,12 @@ class StudioClient:
         return self._req("POST", f"/api/tracks/{track_id}/ab",
                          {"track_b": track_b, "decision": decision})
 
+    def project_build(self, track_id):
+        return self._req("POST", f"/api/tracks/{track_id}/project")
+
+    def project_get(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/project")
+
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
 
