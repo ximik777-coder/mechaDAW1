@@ -169,6 +169,8 @@ class CreatePanel(QWidget):
         self.abc = QPlainTextEdit()
         self.abc.setPlaceholderText("ABC-партитура (необязательно): X:1, M:4/4, Q:1/4=128...")
         self.abc.setFixedHeight(60)
+        f.setColumnStretch(0, 0)
+        f.setColumnStretch(1, 1)
         f.addWidget(QLabel("Название"), 0, 0)
         f.addWidget(self.title, 0, 1)
         f.addWidget(QLabel("Стиль"), 1, 0)
@@ -216,6 +218,7 @@ class CreatePanel(QWidget):
         gr.addWidget(self.batch, 0, 1)
         gr.addWidget(QLabel("Шаги"), 1, 0)
         gr.addWidget(self.steps, 1, 1)
+        gr.setColumnStretch(1, 1)
         gr.addWidget(QLabel("Seed"), 2, 0)
         gr.addWidget(self.seed, 2, 1)
         lay.addWidget(g3)
@@ -593,6 +596,7 @@ class MainWindow(QMainWindow):
         self.selected_id = None
         self.setWindowTitle("Suno Local Studio")
         self.resize(1280, 800)
+        self.setMinimumSize(1180, 720)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -625,9 +629,11 @@ class MainWindow(QMainWindow):
         root.addLayout(srow)
 
         split = QSplitter()
+        split.setChildrenCollapsible(False)
         root.addWidget(split, 1)
 
         self.create_panel = CreatePanel(self)
+        self.create_panel.setMinimumWidth(330)
         split.addWidget(self.create_panel)
 
         mid = QWidget()
