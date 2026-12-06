@@ -40,6 +40,13 @@ HINTS = {
 
 
 def load_tracks():
+    try:
+        import store
+        data = store.load(os.path.join(OUT, "tracks.db"), DB, migrate=False)
+        if data:
+            return data
+    except Exception:
+        pass
     for path in (DB, DB + ".bak"):
         if os.path.exists(path):
             try:
