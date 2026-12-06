@@ -99,6 +99,9 @@ class StudioClient:
     def project_get(self, track_id):
         return self._req("GET", f"/api/tracks/{track_id}/project")
 
+    def envcheck(self, verify_hash=False):
+        return self._req("GET", f"/api/envcheck{'?hash=1' if verify_hash else ''}")
+
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
 

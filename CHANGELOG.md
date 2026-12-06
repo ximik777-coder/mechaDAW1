@@ -2,6 +2,24 @@
 
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/).
 
+## [Не издано] — Этап 14
+
+### Этап 14 — 🩺 environment_check.py (диагностика вместо гаданий по логам)
+- Новый модуль `environment_check.py` (чистый stdlib — работает до установки зависимостей):
+  `python environment_check.py` печатает отчёт «что зелёное / что чинить»,
+  `--hash` дополнительно сверяет sha256 моделей с `models_manifest.json`.
+- Проверки: версия Python, обязательные модули (aiohttp/fastapi/uvicorn/jinja2/numpy/soundfile)
+  и опциональные (PySide6), GPU + драйвер + занятая VRAM через nvidia-smi,
+  CUDA DLL (cudart/cublas) в engine_win, обязательные модели (5 GGUF YuE2-стека),
+  свободные порты 8087/8088/8089, health движков yue2/ace (зомби-порт ≠ живой движок), Ollama.
+- Каждая проверка возвращает `{name, status, detail, fix}`: `ok/warn/fail/skip` + конкретную
+  подсказку по починке («pip install ...», «python download_all.py», «положи DLL из CUDA redistrib»).
+- API: `GET /api/envcheck` (`?hash=1` — медленная проверка хэшей); общий итог `ok` = нет ни одного fail.
+- PySide6: кнопка **🩺 Диагностика** — отчёт в диалоге с ✅/⚠️/❌/➖ и строками «→ как чинить»;
+  мост `envcheck()`.
+- Новые тесты `tests/test_envcheck.py` (10): чеки модулей/моделей/портов, структура run_checks,
+  формат отчёта, CLI exit-code, API. Всего 117 тестов OK.
+
 ## [Не издано] — Этап 13
 
 ### Этап 13 — 📁 Song Project (проект песни вместо одного WAV)

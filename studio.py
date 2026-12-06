@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
+import environment_check as _envcheck
 import eq as _eq
 import profiles as _profiles
 import songproject as _songproj
@@ -2601,6 +2602,23 @@ async def api_project_download(track_id: str):
     from fastapi.responses import Response
     return Response(content=data, media_type="application/zip",
                     headers={"Content-Disposition": f"attachment; filename={track_id}-project.zip"})
+
+@app.get("/api/envcheck")
+async def api_envcheck(hash: int = 0):
+    """Diagnostics before/at studio start (roadmap #9).
+
+    hash=1 also verifies model sha256 against models_manifest.json (slow on GGUF).
+    """
+    base = os.path.dirname(os.path.abspath(__file__))
+    res = await asyncio.to_thread(
+        _envcheck.run_checks, base_dir=base, verify_hash=bool(hash), own_ports=(8088,))
+    if not res.get("ok"):
+        print("[EnvCheck] problems found:")
+        for c in res["checks"]:
+            if c["status"] == "fail":
+                print(f"  [XX] {c['name']}: {c['detail']} | fix: {c.get('fix', '')}")
+    return res
+
 
 @app.get("/api/sysload")
 async def api_sysload():
