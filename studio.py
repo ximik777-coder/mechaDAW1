@@ -5,6 +5,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -24,6 +25,11 @@ ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
 ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
 VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
 VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
+YUE_PORT = 8087
+ENGINE_BREATHER_EVERY_N = int(os.environ.get("ENGINE_BREATHER_EVERY_N", "4"))
+ENGINE_RESTART_HEALTH_S = float(os.environ.get("ENGINE_RESTART_HEALTH_S", "300"))
+_ENGINE_LOCK = asyncio.Lock()
+_ENGINE_RESTARTS = {"count": 0}
 
 async def _vram_guard(what):
     """Wait for enough free VRAM before a heavy engine job.
@@ -54,6 +60,148 @@ def _poll_deadline():
 def _poll_check(deadline, what):
     if time.monotonic() > deadline:
         raise RuntimeError(f"{what}: engine timeout after {ENGINE_TIMEOUT_S:.0f}s (stuck or crashed)")
+
+def _launcher_mod():
+    """Import launcher.py for its helpers (port cleanup, pid checks).
+    Returns None when studio runs standalone (no launcher in sys.path)."""
+    try:
+        import launcher
+        return launcher
+    except Exception:
+        return None
+
+def _yue_launch_cmd():
+    """(cmd, cwd) to spawn the yue engine, from launcher's spec or a fallback."""
+    lm = _launcher_mod()
+    if lm is not None:
+        try:
+            spc = lm.spec_yue()
+            return list(spc["cmd"]), spc.get("cwd", os.getcwd())
+        except Exception:
+            pass
+    base = os.path.dirname(os.path.abspath(__file__))
+    for name in ("yue2-server.exe", "yue-server.exe"):
+        exe = os.path.join(base, "engine_win", name)
+        if os.path.exists(exe):
+            cmd = [exe,
+                   "--model", "models/YuE2-3B-Q8_0.gguf",
+                   "--vae", "models/YuE2-Vae-F32.gguf",
+                   "--tokenizer", "models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+                   "--transcriber", "models/SheetSage2-Q8_0.gguf",
+                   "--max-seq", "12288",
+                   "--port", str(YUE_PORT)]
+            return cmd, base
+    return None, None
+
+def _launcher_pid_alive():
+    """True if launcher.py is running (it supervises and revives the engine)."""
+    lm = _launcher_mod()
+    if lm is None:
+        return False
+    pf = os.path.join(getattr(lm, "LOG_DIR", "logs"), "launcher.pid")
+    try:
+        with open(pf) as f:
+            pid = int(f.read().strip())
+    except Exception:
+        return False
+    try:
+        return bool(lm._alive(pid))
+    except Exception:
+        return False
+
+def _kill_yue_port():
+    """Kill whatever listens on the yue port (launcher helper or raw fallback)."""
+    lm = _launcher_mod()
+    if lm is not None:
+        try:
+            lm._free_port(YUE_PORT)
+            return
+        except Exception:
+            pass
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            pids = set()
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" \
+                        and parts[1].endswith(f":{YUE_PORT}"):
+                    pids.add(parts[4])
+            for pid in pids:
+                subprocess.run(["taskkill", "/F", "/PID", pid],
+                               capture_output=True, timeout=10)
+        else:
+            out = subprocess.run(["lsof", "-t", "-i", f"tcp:{YUE_PORT}"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            for pid in {p.strip() for p in out.split() if p.strip().isdigit()}:
+                os.kill(int(pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+async def _wait_engine_health(wait_s=None):
+    """Poll :8087/health until 200 or deadline. Heartbeat every 30s."""
+    wait_s = ENGINE_RESTART_HEALTH_S if wait_s is None else wait_s
+    deadline = time.monotonic() + wait_s
+    t0 = time.monotonic()
+    last_beat = t0
+    while time.monotonic() < deadline:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{YUE_BASE}/health",
+                                       timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                    if resp.status == 200:
+                        return True
+        except Exception:
+            pass
+        now = time.monotonic()
+        if now - last_beat >= 30.0:
+            last_beat = now
+            print(f"[Engine] waiting for yue health... ({int(now - t0)}s/{int(wait_s)}s)")
+        await asyncio.sleep(2.0)
+    return False
+
+def _spawn_yue():
+    """Standalone-mode fallback: launch the engine ourselves (no launcher)."""
+    cmd, cwd = _yue_launch_cmd()
+    if not cmd or (not cmd[0].startswith(sys.executable) and not os.path.exists(cmd[0])):
+        print("[Engine] cannot relaunch: engine executable not found in engine_win/")
+        return False
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log = open(os.path.join(log_dir, "yue2_cuda_engine.log"), "ab", buffering=0)
+    log.write(f"\n===== studio restart {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n".encode())
+    try:
+        subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"[Engine] engine spawn failed: {e}")
+        return False
+    print(f"[Engine] spawned yue engine (standalone mode): {cmd[0]}")
+    return True
+
+async def engine_restart(reason=""):
+    """Kill the yue engine and wait until it answers /health again.
+
+    With the launcher alive it detects the death and revives the engine itself;
+    standalone studio spawns the engine process directly. Never raises.
+    """
+    async with _ENGINE_LOCK:
+        _ENGINE_RESTARTS["count"] += 1
+        n = _ENGINE_RESTARTS["count"]
+        print(f"[Engine] restart #{n} ({reason}): stopping yue engine on port {YUE_PORT}...")
+        supervised = _launcher_pid_alive()
+        if supervised:
+            print("[Engine] launcher is alive - it will revive the engine automatically")
+        _kill_yue_port()
+        if await _wait_engine_health(15.0):
+            print(f"[Engine] restart #{n}: engine healthy again (fast revive)")
+            return True
+        if not supervised and not _spawn_yue():
+            return False
+        ok = await _wait_engine_health()
+        print(f"[Engine] restart #{n}: {'OK' if ok else 'FAILED (no health response)'}")
+        return ok
 OUTPUT_DIR = os.path.abspath("output")
 DB_FILE = os.path.join(OUTPUT_DIR, "tracks.json")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -374,6 +522,7 @@ def parse_multipart(raw_bytes, content_type):
     msg_bytes = b"Content-Type: " + content_type.encode("utf-8") + b"\r\n\r\n" + raw_bytes
     msg = email.message_from_bytes(msg_bytes)
     results = list()
+    skipped = list()
     meta = {}
     for part in msg.walk():
         if part.is_multipart():
@@ -387,11 +536,13 @@ def parse_multipart(raw_bytes, content_type):
                 meta = {}
         elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
             if not _sniff_audio(payload):
-                print(f"[Parse warn] skipped non-audio part: ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
+                skipped.append(f"ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
                 continue
             ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
             results.append({"meta": meta, "audio": payload, "ext": ext})
             meta = {}
+    if skipped:
+        print(f"[Parse] skipped {len(skipped)} non-audio part(s): " + "; ".join(skipped[:5]))
     return results
 
 @app.get("/", response_class=HTMLResponse)
@@ -1226,9 +1377,19 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
                     qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5})
                     chunks.append(data.astype(np.float32))
+            chunks_since_restart = 0
             for i, (tag, text) in enumerate(() if abc_score else sections):
                 if local_id not in ACTIVE_JOBS:
                     return
+                if ENGINE_BREATHER_EVERY_N > 0 and chunks_since_restart >= ENGINE_BREATHER_EVERY_N:
+                    print(f"[Super] preventive engine breather: {chunks_since_restart} chunks since last restart")
+                    ACTIVE_JOBS[local_id]["stage"] = "Передышка движка: перезапуск yue-server..."
+                    try:
+                        await engine_restart(f"preventive breather after {chunks_since_restart} chunks")
+                    except Exception as e:
+                        print(f"[Super] preventive restart failed ({e}) - continuing anyway")
+                    chunks_since_restart = 0
+                qc_why = "ok"
                 sec_lyr = f"[{tag}]\n{text}"
                 sec_dur = sec_durs[i]
                 inst, codes = None, ""
@@ -1296,18 +1457,37 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     try:
                         voc = await _yue_synth(session, vp)
                         print(f"[Super] chunk {i + 1}: binding OK on second chance")
+                        qc_why = "binding ok on 2nd try"
                     except RuntimeError as e2:
-                        print(f"[Super] chunk {i + 1}: binding failed again ({e2}); retrying without source tokens")
-                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
-                        vp2 = dict(vp)
-                        vp2.pop("source_tokens", None)
-                        vp2.pop("source_start", None)
-                        vp2.pop("source_end", None)
-                        vp2["duration"] = sec_dur
-                        vp2["cot"] = "full"
-                        voc = await _yue_synth(session, vp2)
-                        vp = vp2
-                        codes = ""
+                        print(f"[Super] chunk {i + 1}: binding failed twice ({e2}) - engine breather, then third try WITH binding")
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): перезапуск движка"
+                        ok_re = False
+                        try:
+                            ok_re = await engine_restart(f"binding failed 2x at chunk {i + 1}")
+                        except Exception as e_re:
+                            print(f"[Super] engine restart failed ({e_re})")
+                        chunks_since_restart = 0
+                        if ok_re:
+                            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): третья попытка привязки"
+                            try:
+                                voc = await _yue_synth(session, vp)
+                                print(f"[Super] chunk {i + 1}: binding OK after engine restart")
+                                qc_why = "binding ok after engine restart"
+                            except RuntimeError as e3:
+                                print(f"[Super] chunk {i + 1}: binding failed after restart ({e3}) - fallback without tokens")
+                        if not qc_why.startswith("binding"):
+                            print(f"[Super] chunk {i + 1}: falling back to vocal without source tokens")
+                            ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
+                            vp2 = dict(vp)
+                            vp2.pop("source_tokens", None)
+                            vp2.pop("source_start", None)
+                            vp2.pop("source_end", None)
+                            vp2["duration"] = sec_dur
+                            vp2["cot"] = "full"
+                            voc = await _yue_synth(session, vp2)
+                            vp = vp2
+                            codes = ""
+                            qc_why = "fallback: binding failed 3x"
                 if local_id not in ACTIVE_JOBS:
                     return
                 data, sr = sf.read(io.BytesIO(voc), always_2d=True)
@@ -1326,8 +1506,9 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
                 n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0)})
                 chunks.append(data.astype(np.float32))
+                chunks_since_restart += 1
             if not chunks:
                 raise RuntimeError("нет кусков")
             glued = await asyncio.to_thread(glue_chunks, chunks, sr_ref, 0.6 if abc_score else 0.4, bpm)
@@ -1689,6 +1870,13 @@ async def ai_lyrics(request: Request):
         return {"lyrics": text}
     except Exception:
         return {"error": f"Ollama не отвечает на localhost:11434. Установи ollama.com и сделай: ollama pull {model}"}
+
+@app.post("/api/engine/restart")
+async def api_engine_restart():
+    if ACTIVE_JOBS:
+        raise HTTPException(status_code=409, detail="generation in progress - cancel jobs first")
+    ok = await engine_restart("manual (UI button)")
+    return {"ok": bool(ok), "restarts_total": _ENGINE_RESTARTS["count"]}
 
 @app.post("/api/cancel/{local_id}")
 async def cancel_job(local_id: str):
