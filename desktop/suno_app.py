@@ -16,15 +16,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bridge import StudioClient, StudioError  # noqa: E402
-from widgets import GpuDashboard, MixerPanel, TimelineWidget  # noqa: E402
+from theme import QSS, ACCENT  # noqa: E402
+from widgets import (GpuDashboard, MixerPanel, SpectrumView, TimelineWidget,
+                     TrackDelegate)  # noqa: E402
 from planner import parse_bpm  # noqa: E402
 from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
-from PySide6.QtGui import QFont  # noqa: E402
+from PySide6.QtGui import QColor, QFont  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSplitter,
-    QVBoxLayout, QWidget)
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QSlider, QSplitter, QVBoxLayout, QWidget)
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -33,23 +35,6 @@ except Exception:
     HAVE_PLAYER = False
 
 ACCENT = "#f97316"
-STYLE = """
-QMainWindow, QWidget { background:#0e0e11; color:#fafafa; font-size:13px; }
-QGroupBox { border:1px solid #27272a; border-radius:10px; margin-top:10px; padding-top:6px; }
-QGroupBox::title { subcontrol-origin: margin; left:10px; color:#a1a1aa; }
-QLineEdit, QPlainTextEdit, QComboBox, QListWidget {
-    background:#141417; border:1px solid #27272a; border-radius:8px; padding:4px; }
-QListWidget::item { padding:6px; border-radius:6px; }
-QListWidget::item:selected { background:#3f2a12; color:#fff; }
-QPushButton { background:#1f1f23; border:1px solid #2e2e34; border-radius:8px; padding:6px 10px; }
-QPushButton:hover { border-color:%s; }
-QPushButton#primary { background:#%s; color:#fff; font-weight:800; border:none; padding:12px; }
-QPushButton#drop { color:#ef4444; }
-QLabel#muted { color:#71717a; font-size:11px; }
-QLabel#head { font-size:15px; font-weight:800; }
-QSlider::groove:horizontal { height:6px; background:#27272a; border-radius:3px; }
-QSlider::handle:horizontal { width:14px; margin:-5px 0; border-radius:7px; background:%s; }
-""" % (ACCENT, "f97316", ACCENT)
 
 
 class ConstructorPanel(QWidget):
@@ -272,6 +257,105 @@ class CreatePanel(QWidget):
             QMessageBox.warning(self, "AI", d.get("error", "Ollama не ответила"))
 
 
+class ScoreDialog(QDialog):
+    """ABC score editor (YuE2-Studio style): read, fix notes, save, re-run."""
+
+    def __init__(self, app, track):
+        super().__init__(app)
+        self.app = app
+        self.track = track
+        self.setWindowTitle(f"🎼 Партитура — {track.get('title', '')}")
+        self.resize(640, 560)
+        lay = QVBoxLayout(self)
+        self.edit = QPlainTextEdit()
+        self.edit.setPlaceholderText("X:1\nM:4/4\nQ:1/4=128\nK:Am\n...")
+        lay.addWidget(self.edit, 1)
+        self.hint = QLabel("")
+        self.hint.setObjectName("muted")
+        lay.addWidget(self.hint)
+        row = QHBoxLayout()
+        save = QPushButton("💾 Сохранить")
+        save.setObjectName("primary")
+        save.clicked.connect(self.save)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        row.addWidget(save)
+        row.addWidget(close)
+        lay.addLayout(row)
+        try:
+            d = app.client.score_get(track["id"])
+            self.edit.setPlainText(d.get("abc", ""))
+            self.hint.setText(f"источник: {d.get('source', '?')} — правь ноты/слова и сохраняй, потом перегенерируй трек")
+        except Exception as e:
+            self.hint.setText(f"не удалось загрузить партитуру: {e}")
+
+    def save(self):
+        abc = self.edit.toPlainText().strip()
+        if not abc:
+            QMessageBox.warning(self, "Партитура", "Пустая партитура — сохранять нечего.")
+            return
+        try:
+            self.app.client.score_save(self.track["id"], abc)
+        except Exception as e:
+            QMessageBox.warning(self, "Партитура", f"Ошибка сохранения: {e}")
+            return
+        QMessageBox.information(self, "Партитура",
+                                "Партитура сохранена в output. Запусти новый прогон с этим треком — движок споёт по исправленным нотам.")
+        self.accept()
+
+
+class EffectsPanel(QWidget):
+    """Spectrum snapshot + fade-in/fade-out, applied via Constructor rebuild."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        t = QLabel("🎚 Эффекты")
+        t.setObjectName("head")
+        t.setStyleSheet(f"color:{ACCENT};")
+        lay.addWidget(t)
+        self.spec = SpectrumView()
+        lay.addWidget(self.spec, 1)
+        grid = QGridLayout()
+        self.fade_in = QSlider(Qt.Horizontal)
+        self.fade_in.setRange(0, 80)
+        self.fade_in.setValue(0)
+        self.fade_out = QSlider(Qt.Horizontal)
+        self.fade_out.setRange(0, 80)
+        self.fade_out.setValue(0)
+        self.lab_in = QLabel("fade-in 0.0s")
+        self.lab_out = QLabel("fade-out 0.0s")
+        for lab in (self.lab_in, self.lab_out):
+            lab.setObjectName("muted")
+        self.fade_in.valueChanged.connect(lambda v: self.lab_in.setText(f"fade-in {v / 10:.1f}s"))
+        self.fade_out.valueChanged.connect(lambda v: self.lab_out.setText(f"fade-out {v / 10:.1f}s"))
+        grid.addWidget(QLabel("Вход"), 0, 0)
+        grid.addWidget(self.fade_in, 0, 1)
+        grid.addWidget(self.lab_in, 0, 2)
+        grid.addWidget(QLabel("Конец"), 1, 0)
+        grid.addWidget(self.fade_out, 1, 1)
+        grid.addWidget(self.lab_out, 1, 2)
+        lay.addLayout(grid)
+        self.apply_btn = QPushButton("🎚 Применить фейды (пересобрать)")
+        self.apply_btn.clicked.connect(self.apply)
+        lay.addWidget(self.apply_btn)
+        hint = QLabel("Спектр финального WAV; фейды применяются при пересборке (создаётся новая версия)")
+        hint.setObjectName("muted")
+        lay.addWidget(hint)
+
+    def load_spectrum(self, track_id):
+        try:
+            d = self.app.client.spectrum(track_id)
+            self.spec.set_bands(d.get("bands") or [])
+        except Exception:
+            self.spec.set_bands([])
+
+    def apply(self):
+        self.app.apply_fades(self.fade_in.value() / 10.0, self.fade_out.value() / 10.0)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -339,6 +423,7 @@ class MainWindow(QMainWindow):
             head.addWidget(b)
         mlay.addLayout(head)
         self.tracks_list = QListWidget()
+        self.tracks_list.setItemDelegate(TrackDelegate(self))
         self.tracks_list.itemSelectionChanged.connect(self.on_select)
         self.tracks_list.itemDoubleClicked.connect(lambda *_: self.play_sel())
         mlay.addWidget(self.tracks_list, 1)
@@ -359,13 +444,19 @@ class MainWindow(QMainWindow):
         self.i_qc.setFixedHeight(90)
         self.i_qc.itemDoubleClicked.connect(self.repaint_chunk)
         self.con = ConstructorPanel(self)
+        self.eff = EffectsPanel(self)
+        self.score_btn = QPushButton("🎼 Партитура (править ноты)")
+        self.score_btn.setObjectName("ghost")
+        self.score_btn.clicked.connect(self.open_score)
         rlay.addWidget(self.i_title)
         rlay.addWidget(self.i_style)
         rlay.addWidget(QLabel("Текст"))
         rlay.addWidget(self.i_lyr)
         rlay.addWidget(QLabel("QC кусков (двойной клик = repaint)"))
         rlay.addWidget(self.i_qc)
+        rlay.addWidget(self.score_btn)
         rlay.addWidget(self.con, 1)
+        rlay.addWidget(self.eff)
         split.addWidget(right)
         split.setSizes([380, 480, 380])
 
@@ -380,31 +471,44 @@ class MainWindow(QMainWindow):
         self.timeline_w.on_play_chunk = self.play_url
         self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
 
-        # --- player bar ---
+        # --- player bar (Spotify-style) ---
         prow = QHBoxLayout()
         self.pp = QPushButton("▶")
         self.pp.setFixedWidth(44)
         self.pp.clicked.connect(self.toggle_play)
         self.p_title = QLabel("Нет трека")
+        self.p_time = QLabel("0:00 / 0:00")
+        self.p_time.setObjectName("muted")
         self.bar_lab = QLabel("")
         self.bar_lab.setObjectName("muted")
         self.seek = QSlider(Qt.Horizontal)
-        self.seek.setRange(0, 100)
+        self.seek.setRange(0, 1000)
+        self.seek.sliderMoved.connect(self._seek_moved)
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(80)
+        self.vol.setFixedWidth(110)
+        self.vol.setToolTip("Громкость")
         if HAVE_PLAYER:
             self.audio = QAudioOutput()
+            self.audio.setVolume(0.8)
             self.player = QMediaPlayer()
             self.player.setAudioOutput(self.audio)
             self.player.positionChanged.connect(self._pos)
             self.player.durationChanged.connect(self._dur)
             self.player.playbackStateChanged.connect(self._state)
+            self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100.0))
         else:
             self.player = None
             self.pp.setEnabled(False)
             self.p_title.setText("Плеер недоступен (нет QtMultimedia)")
         prow.addWidget(self.pp)
         prow.addWidget(self.p_title, 1)
+        prow.addWidget(self.p_time)
         prow.addWidget(self.bar_lab)
         prow.addWidget(self.seek, 3)
+        prow.addWidget(QLabel("🔊"))
+        prow.addWidget(self.vol)
         root.addLayout(prow)
 
         self.tl_bpm = 120
@@ -441,9 +545,12 @@ class MainWindow(QMainWindow):
         self.tracks_list.blockSignals(True)
         self.tracks_list.clear()
         for t in self.tracks:
-            it = QListWidgetItem(f"{'♥ ' if t.get('liked') else ''}{t['title']}   •   {t.get('format', '')} {t.get('duration', 0)}s"
-                                 + (f"   •   v{t['version']}" if t.get("version") else ""))
-            it.setData(Qt.UserRole, t["id"])
+            sub = f"{t.get('format', '')} • {t.get('duration', 0)}s"
+            if t.get("version"):
+                sub += f" • v{t['version']}"
+            meta = {"id": t["id"], "title": t["title"], "sub": sub, "liked": bool(t.get("liked"))}
+            it = QListWidgetItem()
+            it.setData(Qt.UserRole, meta)
             self.tracks_list.addItem(it)
             if t["id"] == sel:
                 it.setSelected(True)
@@ -566,9 +673,12 @@ class MainWindow(QMainWindow):
         for q in (t.get("qc") or []):
             why = q.get("why", "")
             extra = f" • {why}" if why and why != "ok" else ""
-            self.i_qc.addItem(f"Кусок {q['chunk']} ({q['tag']}): привязка {'✓' if q.get('ref') else '✗'}"
-                              f", {q.get('dur', 0):.0f}s{extra}")
+            it = QListWidgetItem(f"Кусок {q['chunk']} ({q['tag']}): привязка {'✓' if q.get('ref') else '✗'}"
+                                 f", {q.get('dur', 0):.0f}s{extra}")
+            it.setForeground(QColor("#22c55e") if q.get("ref") else QColor("#ef4444"))
+            self.i_qc.addItem(it)
         self.con.load(t)
+        self.eff.load_spectrum(t["id"])
         self.p_title.setText(t["title"])
         self.timeline_w.set_data(None)
         self.mixer.load([])
@@ -618,6 +728,37 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Скачать", str(e))
 
+    def open_score(self):
+        t = self._track()
+        if not t:
+            self.msg("Партитура", "Сначала выбери трек в библиотеке.")
+            return
+        dlg = ScoreDialog(self, t)
+        dlg.exec()
+
+    def apply_fades(self, fade_in, fade_out):
+        t = self._track()
+        if not t:
+            self.msg("Эффекты", "Сначала выбери трек в библиотеке.")
+            return
+        if fade_in <= 0 and fade_out <= 0:
+            self.msg("Эффекты", "Оба фейда на нуле — менять нечего.")
+            return
+        self.eff.apply_btn.setEnabled(False)
+        QApplication.processEvents()
+        try:
+            gains = self.mixer.gains()
+            r = self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop),
+                                    {k: v for k, v in gains.items() if abs(v - 1.0) > 1e-6},
+                                    fade_in=fade_in, fade_out=fade_out)
+        except Exception as e:
+            self.eff.apply_btn.setEnabled(True)
+            QMessageBox.warning(self, "Эффекты", str(e))
+            return
+        self.eff.apply_btn.setEnabled(True)
+        self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s собрана.")
+        self.refresh()
+
     def repaint_chunk(self, it):
         t = self._track()
         if not t:
@@ -658,10 +799,12 @@ class MainWindow(QMainWindow):
             self.pp.setText("||")
 
     def _pos(self, ms):
-        if self.player and self.player.duration():
+        dur_ms = (self.player.duration() if self.player else 0) or 0
+        if dur_ms:
             self.seek.blockSignals(True)
-            self.seek.setValue(int(ms * 100 / self.player.duration()))
+            self.seek.setValue(int(ms * 1000 / dur_ms))
             self.seek.blockSignals(False)
+        self.p_time.setText(f"{ms // 60000}:{ms // 1000 % 60:02d} / {dur_ms // 60000}:{dur_ms // 1000 % 60:02d}")
         pos_s = ms / 1000.0
         self.timeline_w.set_position(pos_s)
         try:
@@ -669,6 +812,10 @@ class MainWindow(QMainWindow):
             self.bar_lab.setText(f"Такт {int(bar) + 1}.{int((bar % 1) * 4) + 1}")
         except Exception:
             pass
+
+    def _seek_moved(self, val):
+        if self.player and self.player.duration():
+            self.player.setPosition(int(val * self.player.duration() / 1000))
 
     def _dur(self, _ms):
         pass
@@ -679,7 +826,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet(STYLE)
+    app.setStyleSheet(QSS)
     app.setFont(QFont("Segoe UI", 10))
     win = MainWindow()
     win.show()

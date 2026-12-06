@@ -51,6 +51,15 @@ class StudioClient:
     def timeline(self, track_id):
         return self._req("GET", f"/api/tracks/{track_id}/timeline")
 
+    def score_get(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/score")
+
+    def score_save(self, track_id, abc):
+        return self._req("POST", f"/api/tracks/{track_id}/score", {"abc": abc})
+
+    def spectrum(self, track_id):
+        return self._req("GET", f"/api/tracks/{track_id}/spectrum")
+
     def terminate(self, pid):
         return self._req("POST", "/api/engine/terminate", {"pid": int(pid)})
 
@@ -62,8 +71,9 @@ class StudioClient:
     def generate(self, payload):
         return self._req("POST", "/api/generate", payload)
 
-    def rebuild(self, track_id, order, drop, gains=None):
-        body = {"track_id": track_id, "order": order, "drop": list(drop)}
+    def rebuild(self, track_id, order, drop, gains=None, fade_in=0.0, fade_out=0.0):
+        body = {"track_id": track_id, "order": order, "drop": list(drop),
+                "fade_in": float(fade_in), "fade_out": float(fade_out)}
         if gains:
             body["gains"] = {str(k): float(v) for k, v in gains.items() if float(v) != 1.0}
         return self._req("POST", "/api/rebuild", body)
