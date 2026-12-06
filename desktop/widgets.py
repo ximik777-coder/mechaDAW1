@@ -22,6 +22,11 @@ from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QPushButton,
 
 from theme import ACCENT, VIOLET, clip_color, cover_pair  # noqa: F401
 
+import os as _os
+import sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from eq import gain_curve  # noqa: E402
+
 RULER_L = 46
 RULER_H = 16
 
@@ -471,3 +476,69 @@ class GpuDashboard(QWidget):
         except Exception as e:
             self.app.msg("GPU", f"Ошибка: {e}")
         self.refresh()
+
+
+class EQCurve(QWidget):
+    """Frequency-response curve for the 3-band EQ (low shelf / mid peak / high shelf)."""
+
+    F_LO, F_HI = 30.0, 20000.0
+    DB_SPAN = 16.0
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(84)
+        self._gains = (0.0, 0.0, 0.0)
+
+    def set_gains(self, low_db, mid_db, high_db):
+        self._gains = (low_db, mid_db, high_db)
+        self.update()
+
+    def paintEvent(self, ev):
+        from PySide6.QtGui import QPainterPath
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#101014"))
+        p.setPen(QPen(QColor("#26262c"), 1))
+        for k in range(1, 4):
+            y = h * k / 4.0
+            p.drawLine(0, int(y), w, int(y))
+        y0 = int(h / 2)
+        p.setPen(QPen(QColor("#3a3a44"), 1))
+        p.drawLine(0, y0, w, y0)
+
+        n = 96
+        freqs = [self.F_LO * (self.F_HI / self.F_LO) ** (i / (n - 1)) for i in range(n)]
+        dbs = gain_curve(freqs, *self._gains)
+
+        def x_of(i):
+            return int(i * w / (n - 1))
+
+        def y_of(db):
+            return int(h / 2 - db / self.DB_SPAN * (h / 2 - 4))
+
+        path = QPainterPath(QPointF(x_of(0), y_of(dbs[0])))
+        for i in range(1, n):
+            path.lineTo(x_of(i), y_of(dbs[i]))
+        fill = QPainterPath(path)
+        fill.lineTo(w, h)
+        fill.lineTo(0, h)
+        p.setPen(Qt.NoPen)
+        p.fillPath(fill, QColor(249, 115, 22, 46))
+        p.setPen(QPen(QColor(ACCENT), 2))
+        p.drawPath(path)
+
+        p.setPen(QPen(QColor("#8a8a94"), 1))
+        f = QFont(self.font())
+        f.setPointSize(7)
+        p.setFont(f)
+        for label, fr in (("100", 100.0), ("1k", 1000.0), ("10k", 10000.0)):
+            i = round((math.log10(fr) - math.log10(self.F_LO)) /
+                      (math.log10(self.F_HI) - math.log10(self.F_LO)) * (n - 1))
+            p.drawText(min(max(x_of(i) - 8, 0), w - 20), h - 2, label)
+
+        lo, mi, hi = self._gains
+        p.setPen(QPen(QColor("#c8c8d0"), 1))
+        p.drawText(4, 11, f"L{lo:+.0f}  M{mi:+.0f}  H{hi:+.0f} dB")
+        p.end()

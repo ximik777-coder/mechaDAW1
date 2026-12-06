@@ -71,11 +71,13 @@ class StudioClient:
     def generate(self, payload):
         return self._req("POST", "/api/generate", payload)
 
-    def rebuild(self, track_id, order, drop, gains=None, fade_in=0.0, fade_out=0.0):
+    def rebuild(self, track_id, order, drop, gains=None, fade_in=0.0, fade_out=0.0, eq=None):
         body = {"track_id": track_id, "order": order, "drop": list(drop),
                 "fade_in": float(fade_in), "fade_out": float(fade_out)}
         if gains:
             body["gains"] = {str(k): float(v) for k, v in gains.items() if float(v) != 1.0}
+        if eq:
+            body["eq"] = {k: float(v) for k, v in eq.items()}
         return self._req("POST", "/api/rebuild", body)
 
     def repaint(self, track_id, chunk, seed=""):

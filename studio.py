@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
+import eq as _eq
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
@@ -736,6 +737,8 @@ async def api_rebuild(body: dict):
         fade_out = max(0.0, min(10.0, float(body.get("fade_out", 0.0))))
     except Exception:
         fade_out = 0.0
+    eq_raw = body.get("eq") or {}
+    eq_l, eq_m, eq_h = _eq.clamp_gains(eq_raw.get("low", 0), eq_raw.get("mid", 0), eq_raw.get("high", 0))
     tracks = load_tracks()
     t = next((x for x in tracks if x["id"] == track_id), None)
     if not t:
@@ -789,6 +792,9 @@ async def api_rebuild(body: dict):
         n_out = min(len(glued), max(1, int(fade_out * sr_ref)))
         ramp = np.linspace(1.0, 0.0, n_out, dtype=np.float32)[:, None]
         glued[-n_out:] = (glued[-n_out:] * ramp).astype(np.float32)
+    if not _eq.is_neutral(eq_l, eq_m, eq_h):
+        glued = await asyncio.to_thread(_eq.apply, glued, sr_ref, eq_l, eq_m, eq_h)
+        print(f"[Rebuild] EQ applied: low={eq_l:+.1f} mid={eq_m:+.1f} high={eq_h:+.1f} dB")
     glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
     ver = int(t.get("version", 0) or 0) + 1
     nname = f"{track_id}-v{ver}.wav"
@@ -803,9 +809,11 @@ async def api_rebuild(body: dict):
     t["url"] = f"/output/{nname}"
     t["duration"] = dur
     t["rebuild"] = {"order": seq, "dropped": sorted(drop), "gains": {str(k): v for k, v in gains_raw.items() if v != 1.0},
-                    "fade_in": fade_in, "fade_out": fade_out, "at": time.strftime("%H:%M")}
+                    "fade_in": fade_in, "fade_out": fade_out,
+                    "eq": {"low": eq_l, "mid": eq_m, "high": eq_h} if not _eq.is_neutral(eq_l, eq_m, eq_h) else None,
+                    "at": time.strftime("%H:%M")}
     save_tracks(tracks)
-    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, fades={fade_in}/{fade_out}, version=v{ver}, {dur}s")
+    print(f"[Rebuild] {track_id}: order={seq}, dropped={sorted(drop)}, gains={gains_raw or '{}'}, fades={fade_in}/{fade_out}, eq={eq_l:+.1f}/{eq_m:+.1f}/{eq_h:+.1f}, version=v{ver}, {dur}s")
     return {"ok": True, "url": t["url"], "order": seq, "dropped": sorted(drop), "version": ver, "duration": dur}
 
 @app.delete("/api/tracks/{track_id}")
