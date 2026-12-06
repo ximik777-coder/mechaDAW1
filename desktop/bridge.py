@@ -93,6 +93,12 @@ class StudioClient:
         return self._req("POST", f"/api/tracks/{track_id}/ab",
                          {"track_b": track_b, "decision": decision})
 
+    def profiles_get(self):
+        return self._req("GET", "/api/profiles")
+
+    def profiles_set(self, name):
+        return self._req("POST", "/api/profiles", {"name": name})
+
     def repaint(self, track_id, chunk, seed=""):
         return self._req("POST", "/api/repaint",
                          {"track_id": track_id, "chunk": chunk, "seed": seed})
