@@ -21,7 +21,7 @@ from theme import QSS, ACCENT  # noqa: E402
 from widgets import (GpuDashboard, MixerPanel, SpectrumView, TimelineWidget,
                      TrackDelegate, EQCurve)  # noqa: E402
 from planner import parse_bpm  # noqa: E402
-from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtCore import Qt, QSettings, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QColor, QFont  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
@@ -718,6 +718,9 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.eff)
         split.addWidget(right)
         split.setSizes([380, 480, 380])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setStretchFactor(2, 1)
 
         # --- DAW area: timeline + mixer ---
         daw = QHBoxLayout()
@@ -782,6 +785,11 @@ class MainWindow(QMainWindow):
         self.t_sys.timeout.connect(self.sysload)
         self.t_sys.start(2000)
         self.sysload()
+
+    def closeEvent(self, ev):
+        st = QSettings("SunoLocal", "Studio")
+        st.setValue("win/geometry", self.saveGeometry())
+        super().closeEvent(ev)
 
     # ---------- data ----------
     def refresh(self):
@@ -1255,7 +1263,13 @@ def main():
     app.setStyleSheet(QSS)
     app.setFont(QFont("Segoe UI", 10))
     win = MainWindow()
-    win.show()
+    st = QSettings("SunoLocal", "Studio")
+    geo = st.value("win/geometry")
+    if geo is not None:
+        win.restoreGeometry(geo)
+        win.show()
+    else:
+        win.showMaximized()
     return app.exec()
 
 
