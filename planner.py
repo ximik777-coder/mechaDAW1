@@ -21,6 +21,9 @@ import re
 BEATS_PER_BAR = 4.0
 SYL_BEATS = float(os.environ.get("PLANNER_SYL_BEATS", "1.25"))
 LINE_BREATH_BEATS = float(os.environ.get("PLANNER_LINE_BREATH", "1.0"))
+# MS13 breathing caesura: one full bar of music room after every sung section
+# (except the last), so phrases never end exactly at a chunk seam.
+BREATH_BAR = os.environ.get("PLANNER_BREATH_BAR", "1") != "0"
 
 _CYR_VOWEL_RE = re.compile(r"[аеёиоуыэюя]", re.I)
 _LATIN_GROUP_RE = re.compile(r"[aeiouy]+", re.I)
@@ -65,7 +68,7 @@ def bar_seconds(bpm):
 
 
 def section_duration(tag, text, bpm, first=False, floor=25.0, cap=90.0,
-                     first_base=11.0, base=4.0):
+                     first_base=11.0, base=4.0, followed_by=False):
     """Planned duration (seconds) for one section, snapped to whole bars.
 
     first_base is extra intro room for the opening section (engine needs a
@@ -81,6 +84,8 @@ def section_duration(tag, text, bpm, first=False, floor=25.0, cap=90.0,
         dur = base_s + syl * spb * SYL_BEATS + lines * spb * LINE_BREATH_BEATS
     bar = bar_seconds(bpm)
     dur = max(1, math.ceil(dur / bar - 1e-6)) * bar
+    if BREATH_BAR and followed_by and text and text.strip() != "[Instrumental]":
+        dur += bar
     return float(max(floor, min(dur, cap)))
 
 
@@ -89,5 +94,6 @@ def plan_durations(sections, style, abc="", floor=25.0, cap=90.0,
     """Durations for all (tag, text) sections of a song."""
     bpm = parse_bpm(style, abc)
     return [section_duration(tag, text, bpm, first=(i == 0), floor=floor,
-                             cap=cap, first_base=first_base, base=base)
+                             cap=cap, first_base=first_base, base=base,
+                             followed_by=(i < len(sections) - 1))
             for i, (tag, text) in enumerate(sections)]
