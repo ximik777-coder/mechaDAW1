@@ -5,6 +5,8 @@
 **Локальная студия ИИ-музыки без облаков и подписок.** Два движка на твоей CUDA-карте,
 DAW-оболочка на PySide6, супер-режим «Франкенштейн» для песен любой длины.
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24947735.svg)](https://doi.org/10.5281/zenodo.24947735) [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/) [![Tests](https://img.shields.io/badge/tests-285%20passing-brightgreen.svg)](tests/)
+
 > 🤖 **Будущее имя проекта — [MechaDAW](docs/ROADMAP.md)**
 > *(Mecha + DAW)*: так будет называться следующая большая версия — полноценная меха-рабочая станция.
 > Нынешняя студия к ней готовится: Warm Kenny Pro, таймлайн, кит — фундамент уже стоит.
