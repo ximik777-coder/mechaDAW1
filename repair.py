@@ -110,10 +110,68 @@ def detect_dropouts(data, sr):
 
 
 def scan(data, sr):
-    """All defects, sorted by time."""
-    issues = detect_clipping(data, sr) + detect_clicks(data, sr) + detect_dropouts(data, sr)
+    """All defects, sorted by time. Plain-ratio and robust-MAD click detectors
+    are merged (duplicates within 10 ms collapse into one)."""
+    issues = (detect_clipping(data, sr) + detect_clicks(data, sr)
+              + detect_clicks_robust(data, sr) + detect_dropouts(data, sr))
     issues.sort(key=lambda d: d["t"])
+    dedup = []
+    for d in issues:
+        if dedup and d["type"] == "click" and dedup[-1]["type"] == "click" \
+                and abs(d["t"] - dedup[-1]["t"]) < 0.01:
+            continue
+        dedup.append(d)
+    return dedup
+
+
+def detect_clicks_robust(data, sr, z=6.0, floor=0.18):
+    """T10: robust click detector — second difference + MAD (median absolute
+    deviation) threshold. Immune to loudness swings that fool the plain
+    |diff|/RMS ratio; catches micro-spikes the ratio detector misses."""
+    x = np.asarray(data, dtype=np.float32)
+    if x.ndim > 1:
+        x = x[:, 0]
+    if len(x) < 64:
+        return []
+    d2 = np.abs(np.diff(x, n=2)).astype(np.float64)
+    med = float(np.median(d2))
+    mad = float(np.median(np.abs(d2 - med))) * 1.4826 + 1e-9
+    thr = max(floor, z * mad)
+    cand = np.where(d2 > thr)[0]
+    if not len(cand):
+        return []
+    merged = []
+    for i in cand:
+        i = int(i) + 1
+        if merged and i - merged[-1][0] < sr // 160:
+            if d2[i - 1] > merged[-1][1]:
+                merged[-1] = (int(i), float(d2[i - 1]))
+            continue
+        merged.append((int(i), float(d2[i - 1])))
+    issues = []
+    for i, mag in merged:
+        conf = min(1.0, mag / (thr * 3.0))
+        if conf < 0.5:
+            continue
+        issues.append({"type": "click", "t": round(i / sr, 3), "dur": 0.01,
+                       "conf": round(conf, 2), "det": "mad"})
     return issues
+
+
+def _hermite_patch(seg):
+    """Cubic Hermite (Catmull-Rom style) interpolation across the span."""
+    n = len(seg)
+    if n < 5:
+        return np.linspace(seg[0], seg[-1], n)
+    p0, p1 = float(seg[0]), float(seg[-1])
+    m0 = float(seg[1] - seg[0])
+    m1 = float(seg[-1] - seg[-2])
+    u = np.linspace(0.0, 1.0, n)
+    h00 = 2 * u ** 3 - 3 * u ** 2 + 1
+    h10 = u ** 3 - 2 * u ** 2 + u
+    h01 = -2 * u ** 3 + 3 * u ** 2
+    h11 = u ** 3 - u ** 2
+    return h00 * p0 + h10 * (n - 1) * m0 + h01 * p1 + h11 * (n - 1) * m1
 
 
 def declick(data, sr, t, span_s=0.012):
@@ -129,13 +187,15 @@ def declick(data, sr, t, span_s=0.012):
         seg = x[lo:hi]
         k = 9 if hi - lo >= 9 else (hi - lo) | 1
         med = _median1d(seg, k)
+        herm = _hermite_patch(seg.astype(np.float64))
+        patch = (0.5 * med + 0.5 * herm).astype(np.float32)
         n = len(seg)
         edge = min(n // 2, max(1, int(0.002 * sr)))
         w = np.ones(n, dtype=np.float32)
         ramp = np.linspace(0.0, 1.0, edge, dtype=np.float32)
         w[:edge] = ramp
         w[-edge:] = ramp[::-1]
-        x[lo:hi] = med * w + seg * (1.0 - w)
+        x[lo:hi] = patch * w + seg * (1.0 - w)
     else:
         for ch in range(x.shape[1]):
             x[:, ch] = declick(x[:, ch], sr, t, span_s)

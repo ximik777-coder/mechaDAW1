@@ -349,6 +349,41 @@ def _watchdog_path():
     return os.path.join(_logs_dir(), "watchdog.log")
 
 
+_VRAM_FORECAST = {"samples": []}          # last N VRAM utilisation ratios (0..1)
+_VRAM_FORECAST_MAX = 240                  # 15 s * 240 = 1 h of history
+
+
+def vram_forecast_update(ratio):
+    """T14 VramForecaster: feed one VRAM sample (0..1), return (eta_min, trend)
+    where eta_min is the EWMA-projected minutes until the 95% ceiling
+    (Shewhart-style trend over the recent window), or (None, False)."""
+    try:
+        samples = _VRAM_FORECAST["samples"]
+        samples.append(float(ratio))
+        if len(samples) > _VRAM_FORECAST_MAX:
+            del samples[: len(samples) - _VRAM_FORECAST_MAX]
+        if len(samples) < 20:
+            return None, False
+        win = samples[-20:]
+        alpha = 0.2
+        ewma = win[0]
+        for v in win[1:]:
+            ewma = alpha * v + (1 - alpha) * ewma
+        xs = np.arange(len(win), dtype=np.float64)
+        slope = float(np.polyfit(xs, np.asarray(win), 1)[0])
+        if slope <= 1e-6 or ewma < 0.5:
+            return None, False
+        headroom = 0.95 - ewma
+        if headroom <= 0:
+            return 0.0, True
+        eta_min = (headroom / slope) * (WATCHDOG_INTERVAL_S / 60.0)
+        if eta_min <= 0 or eta_min > 30.0:
+            return None, True
+        return float(eta_min), True
+    except Exception:
+        return None, False
+
+
 def _watchdog_line(now=None):
     """One compact JSON status line for the field logger (полевой логгер)."""
     now = time.time() if now is None else now
@@ -362,6 +397,12 @@ def _watchdog_line(now=None):
     gpu, vram = _nvidia_info()
     oom = _engine_log_oom("yue") or []
     warn = []
+    eta_min = None
+    if vram and vram[1]:
+        eta_min, _trend = vram_forecast_update(vram[0] / vram[1])
+        if eta_min is not None and vram[0] < 0.95 * vram[1]:
+            warn.append(f"vram trend: {vram[0] / vram[1] * 100:.0f}% → потолок ~{eta_min:.0f} мин "
+                        f"(EWMA+Шухарт) — приготовь перезапуск движка")
     if vram and vram[1] and vram[0] >= 0.95 * vram[1]:
         warn.append(f"vram ceiling: {int(vram[0])}/{int(vram[1])} MB (>=95%) — движок может упасть по OOM")
     if oom:
@@ -376,6 +417,7 @@ def _watchdog_line(now=None):
         "restarts": _ENGINE_RESTARTS["count"],
         "breather": _breather_count(),
         "oom": oom[:3],
+        "vram_eta_min": round(eta_min, 1) if eta_min is not None else None,
         "warn": warn,
     }, ensure_ascii=False)
 

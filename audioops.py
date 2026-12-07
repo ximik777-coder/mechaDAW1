@@ -185,6 +185,11 @@ def postprocess_audio(audio_bytes: bytes, ext: str, bpm: float = 120.0):
             data[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)[:, None]
 
         data = soft_limit(de_ess(data, sr))
+        if os.environ.get("AUDIOOPS_TRUEPEAK", "1") != "0":
+            try:
+                data = true_peak_limit(data, sr)
+            except Exception:
+                pass
 
         buf = io.BytesIO()
         if ext == "wav":
@@ -469,6 +474,22 @@ def _smooth_curve(curve, k: int = 9):
     return np.convolve(np.pad(curve, pad, mode="edge"), kern, mode="valid")
 
 
+def _cep_envelope(env, sr, lifter_ms: float = 2.2):
+    """Cepstrally-lifted spectral envelope (DS4): smooth formant envelope of a
+    magnitude spectrum via real-cepstrum low-quefrency liftering."""
+    try:
+        n = len(env)
+        cep = np.fft.irfft(np.log(np.asarray(env, dtype=np.float64) + 1e-10))
+        L = max(4, int(lifter_ms / 1000.0 * sr))
+        mask = np.zeros(len(cep))
+        mask[:L] = 1.0
+        mask[-L:] = 1.0
+        out = np.exp(np.real(np.fft.rfft(cep * mask)))
+        return np.clip(out[:n], 1e-6, 1e6)
+    except Exception:
+        return np.asarray(env, dtype=np.float64)
+
+
 def _seamless_condition(a, b, sr, match_window_ms: int = 1500):
     """Condition b's head against a's tail for a seamless seam.
 
@@ -495,6 +516,8 @@ def _seamless_condition(a, b, sr, match_window_ms: int = 1500):
         Z_b = _stft_mag(b[:match_samples, ch], n_fft)
         env_a = np.mean(np.abs(Z_a), axis=1) + 1e-6
         env_b = np.mean(np.abs(Z_b), axis=1) + 1e-6
+        env_a = _cep_envelope(env_a, sr)
+        env_b = _cep_envelope(env_b, sr)
         eq = np.clip(env_a / env_b, 0.65, 1.5)
         eq = _smooth_curve(eq, 9)
         Z_t = _stft_mag(b[:apply_len, ch], n_fft)
@@ -545,6 +568,12 @@ def seamless_stitch_chunks(chunk_a, chunk_b, sr: int = 44100, fade_ms: int = 80,
 
 
 def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0, seamless: bool = True):
+    buffers = list(buffers)
+    if os.environ.get("AUDIOOPS_WSOLA", "1") != "0":
+        try:
+            buffers, _bpm_rep = match_chunk_bpm(buffers, sr, bpm)
+        except Exception:
+            pass
     nch = max(b.shape[1] for b in buffers)
     base = max(1, int(xf * sr))
     min_b = min(len(b) for b in buffers)
@@ -571,6 +600,9 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0, seamless: bool
         for k in range(len(pieces) - 1):
             try:
                 pieces[k + 1] = _seamless_condition(pieces[k], pieces[k + 1], sr)
+                if os.environ.get("AUDIOOPS_LUFS", "1") != "0":
+                    pieces[k + 1] = match_seam_loudness(pieces[k], pieces[k + 1], sr)
+                _seam_qc_report(pieces[k], pieces[k + 1], sr, k + 1, bpm)
             except Exception as e:
                 print(f"[Glue] seamless seam {k + 1} skipped: {e}")
                 break
@@ -578,6 +610,11 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0, seamless: bool
     fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
     fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]
     fi = [max(0, min(f, len(pieces[k + 1]) - ov)) for k, f in enumerate(fi)]
+    if os.environ.get("AUDIOOPS_ZC", "1") != "0":
+        fo = [_snap_zc(pieces[k], f, sr) for k, f in enumerate(fo)]
+        fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
+        fi = [_snap_zc(pieces[k + 1], f, sr) for k, f in enumerate(fi)]
+        fi = [max(0, min(f, len(pieces[k + 1]) - ov)) for k, f in enumerate(fi)]
     advances = [max(0, fo[k] - fi[k]) for k in range(len(pieces) - 1)]
     end = sum(advances) + len(pieces[-1])
     need = 0
@@ -603,6 +640,357 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0, seamless: bool
         if k < len(pieces) - 1:
             pos += advances[k]
     return out[:end]
+
+def _rbj_highshelf(f0, gain_db, q, sr):
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * f0 / sr
+    cw = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    sq = 2.0 * np.sqrt(A) * alpha
+    a0 = (A + 1) - (A - 1) * cw + sq
+    return (
+        (A * ((A + 1) + (A - 1) * cw + sq) / a0,
+         -2.0 * A * ((A - 1) + (A + 1) * cw) / a0,
+         A * ((A + 1) + (A - 1) * cw - sq) / a0),
+        (1.0, 2.0 * ((A - 1) - (A + 1) * cw) / a0,
+         ((A + 1) - (A - 1) * cw - sq) / a0),
+    )
+
+
+def _rbj_highpass(f0, q, sr):
+    w0 = 2.0 * np.pi * f0 / sr
+    cw = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    a0 = 1.0 + alpha
+    return (
+        ((1.0 + cw) / 2.0 / a0, -(1.0 + cw) / a0, (1.0 + cw) / 2.0 / a0),
+        (1.0, -2.0 * cw / a0, (1.0 - alpha) / a0),
+    )
+
+
+def _fft_biquad(x, sr, b, a):
+    """Exact IIR biquad frequency response applied via FFT (pure numpy)."""
+    if x.ndim == 1:
+        x = x[:, None]
+    out = np.empty_like(x, dtype=np.float64)
+    n = len(x)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    z = np.exp(-2j * np.pi * freqs / sr)
+    H = (b[0] + b[1] * z + b[2] * z ** 2) / (a[0] + a[1] * z + a[2] * z ** 2)
+    for ch in range(x.shape[1]):
+        X = np.fft.rfft(x[:, ch])
+        out[:, ch] = np.fft.irfft(X * H, n)
+    return out
+
+
+def lufs(data, sr):
+    """Integrated K-weighted loudness (ITU-R BS.1770-style, pure numpy).
+
+    RLB high-pass (~38 Hz) + high shelf (+4 dB @ ~1.5 kHz), 400 ms blocks
+    with 75% overlap, absolute (-70 LUFS) and relative (-10 LU) gating.
+    """
+    if data.ndim == 1:
+        data = data[:, None]
+    x = data.astype(np.float64)
+    b1, a1 = _rbj_highshelf(1500.0, 3.999, 0.7071, sr)
+    b2, a2 = _rbj_highpass(38.0, 0.5, sr)
+    y = _fft_biquad(_fft_biquad(x, sr, b1, a1), sr, b2, a2)
+    block = max(1, int(0.4 * sr))
+    hop = max(1, int(0.1 * sr))
+    n = len(y)
+    if n < block:
+        ms = float(np.mean(y ** 2)) * y.shape[1]
+    else:
+        starts = np.arange(0, n - block + 1, hop)
+        blocks = np.stack([y[s:s + block] for s in starts])
+        ms = (blocks ** 2).mean(axis=1).sum(axis=1)
+    ms = np.atleast_1d(ms)
+    with np.errstate(divide="ignore"):
+        j = -0.691 + 10.0 * np.log10(np.maximum(ms, 1e-12))
+    g1 = j > -70.0
+    if not np.any(g1):
+        return -70.0
+    rel = -0.691 + 10.0 * np.log10(max(float(np.mean(ms[g1])), 1e-12)) - 10.0
+    g2 = j > rel
+    if not np.any(g2):
+        return -70.0
+    return float(-0.691 + 10.0 * np.log10(max(float(np.mean(ms[g2])), 1e-12)))
+
+
+def match_seam_loudness(a, b, sr, window_s=2.0, max_gain_db=2.0):
+    """LUFS loudness match of b's head against a's tail (T12/MS10).
+
+    Perceptual (K-weighted) gain, clipped to +/- max_gain_db, ramping back to
+    unity over <=4 s. Returns conditioned b; never raises for bad input."""
+    try:
+        w = min(int(window_s * sr), len(a), len(b))
+        if w < int(0.5 * sr):
+            return b
+        l_a = lufs(a[-w:], sr)
+        l_b = lufs(b[:w], sr)
+        if not (np.isfinite(l_a) and np.isfinite(l_b)):
+            return b
+        g_db = float(np.clip(l_a - l_b, -max_gain_db, max_gain_db))
+        if abs(g_db) < 0.05:
+            return b
+        g = 10.0 ** (g_db / 20.0)
+        ramp = np.linspace(g, 1.0, min(len(b), sr * 4))[:, None]
+        b = b.copy()
+        b[:len(ramp)] *= ramp
+        return b
+    except Exception:
+        return b
+
+
+def estimate_bpm(data, sr, lo=60.0, hi=200.0):
+    """Real tempo from audio: spectral-flux onset envelope + FFT autocorrelation.
+
+    Returns (bpm, confidence). conf < ~0.35 means 'no reliable tempo'."""
+    if data.ndim == 1:
+        data = data[:, None]
+    mono = data.mean(axis=1).astype(np.float64)
+    n_fft, hop = 1024, 512
+    if len(mono) < n_fft * 4:
+        return 0.0, 0.0
+    win = np.hanning(n_fft)
+    n_frames = (len(mono) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
+    mag = np.abs(np.fft.rfft(mono[idx] * win, axis=1))
+    env = np.maximum(0.0, np.diff(mag, axis=0)).sum(axis=1)
+    env = env - env.mean()
+    if float(np.std(env)) < 1e-9:
+        return 0.0, 0.0
+    N = 1 << (2 * len(env) - 1).bit_length()
+    F = np.fft.rfft(env, N)
+    ac = np.fft.irfft(F * np.conj(F))[:len(env)]
+    ac /= (ac[0] + 1e-12)
+    fps = sr / float(hop)
+    lag_lo = max(2, int(fps * 60.0 / hi))
+    lag_hi = min(len(ac) - 2, int(fps * 60.0 / lo))
+    if lag_hi <= lag_lo:
+        return 0.0, 0.0
+    lags = np.arange(lag_lo, lag_hi + 1)
+    k = int(np.argmax(ac[lags])) + lag_lo
+    # octave correction: prefer the double tempo when its support is nearly
+    # as strong (a click/half-note train correlates equally at k and k/2)
+    while k // 2 >= lag_lo:
+        k2 = k // 2
+        lo2 = max(lag_lo, k2 - 2)
+        hi2 = min(len(ac) - 1, k2 + 2)
+        local = ac[lo2:hi2 + 1]
+        if float(local.max()) >= 0.85 * float(ac[k]):
+            k = lo2 + int(np.argmax(local))
+        else:
+            break
+    bpm = 60.0 * fps / k
+    if 1 < k < len(ac) - 1:
+        y0, y1, y2 = ac[k - 1], ac[k], ac[k + 1]
+        denom = (y0 - 2.0 * y1 + y2)
+        if abs(denom) > 1e-12:
+            d = 0.5 * (y0 - y2) / denom
+            if abs(d) <= 1.0:
+                bpm = 60.0 * fps / (k + d)
+    return float(np.clip(bpm, lo, hi)), float(ac[k])
+
+
+def wsola_stretch(data, sr, factor):
+    """WSOLA time-stretch (pure numpy). factor > 1 = longer (slower tempo).
+
+    Micro-stretch workhorse for T9/MS8 tempo drift correction (|factor| is
+    expected within 0.97..1.03). Similarity search on the mono mix, identical
+    offsets applied to every channel."""
+    is_mono = data.ndim == 1
+    x = (data[:, None] if is_mono else data).astype(np.float64)
+    n, nch = x.shape
+    if abs(factor - 1.0) < 1e-4 or n < int(0.12 * sr) or not (0.5 <= factor <= 2.0):
+        return data.copy()
+    frame = int(0.064 * sr)
+    ha = max(1, int(0.010 * sr))
+    tol = int(0.008 * sr)
+    overlap = frame - ha
+    mono = x.mean(axis=1)
+    out_len = int(round(n * factor))
+    out = np.zeros((out_len + frame, nch))
+    wsum = np.zeros(out_len + frame)
+    win = np.hanning(frame)
+    w2 = win ** 2
+    step = max(1, tol // 8)
+    prev_d = None
+    out_pos = 0
+    k = 0
+    while out_pos < out_len:
+        p_nom = int(round(k * ha * factor))
+        if p_nom + frame + tol >= n:
+            break
+        lo = max(0, p_nom - tol)
+        hi = min(n - frame, p_nom + tol)
+        d = p_nom
+        if prev_d is not None and hi > lo:
+            e0 = prev_d + ha
+            exp = mono[e0:e0 + overlap]
+            if len(exp) >= 16 and float(np.std(exp)) > 1e-7:
+                e_e = float(np.dot(exp, exp)) + 1e-12
+                best_c, best_d = -np.inf, p_nom
+                for cs in range(lo, hi + 1, step):
+                    cand = mono[cs:cs + overlap]
+                    c = float(np.dot(cand, exp)) / (np.sqrt(float(np.dot(cand, cand)) * e_e) + 1e-12)
+                    if c > best_c:
+                        best_c, best_d = c, cs
+                d = best_d
+        out[out_pos:out_pos + frame] += x[d:d + frame] * win[:, None]
+        wsum[out_pos:out_pos + frame] += w2
+        prev_d = d
+        out_pos += ha
+        k += 1
+    m = wsum > 1e-9
+    out[m] /= wsum[m][:, None] if out.ndim == 2 else wsum[m]
+    out = out[:out_len]
+    if not np.isfinite(out).all():
+        return data.copy()
+    return out[:, 0] if is_mono else out.astype(np.float32)
+
+
+def match_chunk_bpm(chunks, sr, bpm, tol=0.03, min_len_s=5.0):
+    """T9/MS8: measure each chunk's real BPM; micro-stretch (WSOLA) chunks
+    within tol of the beat grid, report bigger drift for repaint (no fix).
+    Returns (chunks, reports)."""
+    out, rep = list(), list()
+    for i, c in enumerate(chunks):
+        try:
+            if bpm <= 0 or c is None or len(c) < int(min_len_s * sr):
+                out.append(c)
+                rep.append(None)
+                continue
+            est, conf = estimate_bpm(c, sr)
+            if conf < 0.35 or est <= 0:
+                out.append(c)
+                rep.append(None)
+                continue
+            r = est / float(bpm)
+            while r < 0.75:
+                r *= 2.0
+            while r >= 1.5:
+                r /= 2.0
+            drift = r - 1.0
+            if abs(drift) <= tol:
+                factor = r
+                out.append(wsola_stretch(c, sr, factor))
+                rep.append({"chunk": i, "est_bpm": round(est, 1), "drift": round(drift, 4),
+                            "stretched": round(factor, 4)})
+                print(f"[Glue] bpm match chunk {i + 1}: {est:.1f} -> {bpm:.1f} (wsola x{factor:.4f})")
+            else:
+                out.append(c)
+                rep.append({"chunk": i, "est_bpm": round(est, 1), "drift": round(drift, 4),
+                            "stretched": False})
+                print(f"[Glue] bpm drift chunk {i + 1}: {est:.1f} vs grid {bpm:.1f} "
+                      f"({drift * 100:+.1f}%) — repaint recommended")
+        except Exception:
+            out.append(c)
+            rep.append(None)
+    return out, rep
+
+
+def _snap_zc(x, pos, sr, search_ms=10.0):
+    """Snap a seam position to the nearest zero crossing (+/- search_ms)."""
+    try:
+        mono = x.mean(axis=1) if x.ndim > 1 else x
+        rad = int(search_ms / 1000.0 * sr)
+        lo = max(1, int(pos) - rad)
+        hi = min(len(mono) - 2, int(pos) + rad)
+        if hi - lo < 4:
+            return int(pos)
+        seg = mono[lo:hi]
+        zc = np.where(np.diff(np.signbit(seg)))[0]
+        if not len(zc):
+            return int(pos)
+        return int(lo + zc[int(np.argmin(np.abs(lo + zc - pos)))])
+    except Exception:
+        return int(pos)
+
+
+def seam_qc(a, b, sr, bpm=None):
+    """Two-level seam quality check (T13/DS15): spectral similarity, phase
+    coherence and loudness jump across the prospective seam a|b."""
+    res = {"ok": True, "spec": None, "phase": None, "rms_db": None, "drift": None}
+    try:
+        w = min(int(1.0 * sr), len(a), len(b))
+        if w < int(0.25 * sr):
+            return res
+        ta = a[-w:].mean(axis=1) if a.ndim > 1 else a[-w:]
+        hb = b[:w].mean(axis=1) if b.ndim > 1 else b[:w]
+        Fa = _stft_mag(ta)
+        Fb = _stft_mag(hb)
+        m = min(Fa.shape[1], Fb.shape[1])
+        ea = np.abs(Fa[:, :m]).mean(axis=1)
+        eb = np.abs(Fb[:, :m]).mean(axis=1)
+        res["spec"] = round(float(np.dot(ea, eb) /
+                                  (np.linalg.norm(ea) * np.linalg.norm(eb) + 1e-12)), 3)
+        rms_a = float(np.sqrt(np.mean(ta ** 2)) + 1e-12)
+        rms_b = float(np.sqrt(np.mean(hb ** 2)) + 1e-12)
+        res["rms_db"] = round(20.0 * float(np.log10(rms_b / rms_a)), 2)
+        ca = ta - ta.mean()
+        cb = hb - hb.mean()
+        cc = np.correlate(cb, ca, "full")
+        res["phase"] = round(float(np.max(np.abs(cc)) /
+                                   (np.linalg.norm(ca) * np.linalg.norm(cb) + 1e-12)), 3)
+        if bpm and bpm > 0:
+            est, conf = estimate_bpm(np.vstack([a[-int(8 * sr):], b[:int(8 * sr)]])
+                                     if a.ndim > 1 else
+                                     np.concatenate([a[-int(8 * sr):], b[:int(8 * sr)]]), sr)
+            if conf >= 0.35 and est > 0:
+                res["drift"] = round(est / float(bpm) - 1.0, 4)
+        res["ok"] = bool((res["spec"] is None or res["spec"] >= 0.6)
+                         and (res["rms_db"] is None or abs(res["rms_db"]) <= 6.0))
+    except Exception:
+        res["ok"] = True
+    return res
+
+
+def _seam_qc_report(a, b, sr, n, bpm):
+    try:
+        qc = seam_qc(a, b, sr, bpm)
+        if not qc["ok"]:
+            print(f"[Glue] seam QC warn {n}: spec={qc['spec']} rms={qc['rms_db']} dB "
+                  f"phase={qc['phase']} — возможно, нужен repaint соседних кусков")
+        return qc
+    except Exception:
+        return None
+
+
+def feather_stitch(a, b, sr, fade_ms=80, max_tries=3):
+    """Feathered splice (T13/DS15): stitch with QC verification, retrying with
+    a doubled feather (crossfade) when the seam does not pass. Returns
+    (result, qc, fade_ms_used)."""
+    out = seamless_stitch_chunks(a, b, sr, fade_ms=fade_ms)
+    qc = None
+    for i in range(max_tries):
+        f = fade_ms * (2 ** i)
+        out = seamless_stitch_chunks(a, b, sr, fade_ms=f)
+        mid = len(a) - f // 2
+        pre = out[max(0, mid - int(1.0 * sr)):mid]
+        post = out[mid:mid + int(1.0 * sr)]
+        qc = seam_qc(pre, post, sr)
+        if qc["ok"]:
+            return out, qc, f
+    return out, qc, fade_ms * (2 ** (max_tries - 1))
+
+
+def true_peak_limit(data, sr, ceiling_db=-1.0, oversample=4):
+    """Honest ISP true-peak ceiling (T15/MS14): measure inter-sample peaks via
+    4x oversampling, apply a single linear gain so TP never exceeds ceiling."""
+    try:
+        target = 10.0 ** (ceiling_db / 20.0)
+        up, _ = _fit_sample_rate(data, sr, sr * int(oversample))
+        tp = float(np.max(np.abs(up))) if up.size else 0.0
+        if tp <= 0.0 or tp <= target:
+            return data
+        g = target / tp
+        print(f"[Postprocess] true-peak x{oversample}: {20.0 * np.log10(tp):.2f} dBTP "
+              f"-> gain {20.0 * np.log10(g):.2f} dB")
+        return (data * np.float32(g)).astype(data.dtype, copy=False)
+    except Exception:
+        return data
+
 
 def _fit_sample_rate(data, sr, target_sr):
     """Band-limited resampler (windowed-sinc, Kaiser 8.6), anti-aliased on
