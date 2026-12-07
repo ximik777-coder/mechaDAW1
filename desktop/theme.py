@@ -86,6 +86,22 @@ QListWidget::item {{
 }}
 QListWidget::item:selected {{ background:#34271f; color:{TEXT}; border-left:3px solid {ACCENT}; }}
 QListWidget::item:hover {{ background:#232830; }}
+QTabWidget::pane {{ border:1px solid {LINE}; border-radius:7px; background:{BG}; top:-1px; }}
+QTabBar::tab {{
+    background:{PANEL}; color:{MUTED}; padding:8px 18px; margin-right:3px;
+    border:1px solid {LINE}; border-bottom:0;
+    border-top-left-radius:7px; border-top-right-radius:7px;
+    font-weight:600;
+}}
+QTabBar::tab:selected {{ background:{BG_ALT}; color:{TEXT}; border-bottom:2px solid {ACCENT}; }}
+QTabBar::tab:hover {{ color:{TEXT}; }}
+QSplitter::handle {{ background:{LINE}; width:2px; }}
+QSplitter::handle:hover {{ background:{ACCENT}; }}
+QProgressBar {{
+    background:{FIELD}; border:1px solid {LINE}; border-radius:6px;
+    text-align:center; color:{TEXT};
+}}
+QProgressBar::chunk {{ background:{ACCENT}; border-radius:5px; }}
 QHeaderView::section {{
     background:{PANEL}; color:{MUTED}; border:0; border-bottom:1px solid {LINE};
     padding:7px; font-weight:600;

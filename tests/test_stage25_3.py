@@ -12,7 +12,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import studio  # noqa: E402
 import version  # noqa: E402
 
-from desktop.bridge import StudioClient, StudioError  # noqa: E402
+import time as _time  # noqa: E402
+
+from desktop.bridge import (StudioClient, StudioError, StudioPoller,  # noqa: E402
+                            job_progress)
 from engines import parse_multipart  # noqa: E402
 
 
@@ -108,6 +111,93 @@ class ParseNoiseTest(unittest.TestCase):
         self.assertIn("benign", line)
         self.assertNotIn("ctype=", line)
         self.assertNotIn("bytes", line)
+
+
+class JobProgressTest(unittest.TestCase):
+    def test_chunk_stage_to_percent(self):
+        self.assertEqual(job_progress("Кусок 3/8 (Verse): вокал"), 37)
+        self.assertEqual(job_progress("Кусок 8/8 (Chorus): вокал"), 100)
+
+    def test_known_stages(self):
+        self.assertEqual(job_progress("План: 8 кусков"), 3)
+        self.assertEqual(job_progress("🕷 Гибрид: минус от ACE-Step (300s)"), 5)
+
+    def test_unknown_and_error(self):
+        self.assertIsNone(job_progress(""))
+        self.assertIsNone(job_progress("Ошибка: boom"))
+        self.assertIsNone(job_progress("Передышка движка: перезапуск yue-server..."))
+
+
+class _FakeClient:
+    def __init__(self):
+        self.n = 0
+
+    def tracks(self):
+        self.n += 1
+        return [{"id": 1, "title": "t"}], []
+
+    def sysload(self):
+        return {"cpu": 5}
+
+    def engines(self):
+        return {"engines": [{"name": "YuE2 CUDA Engine", "healthy": True}]}
+
+
+class StudioPollerTest(unittest.TestCase):
+    def test_snapshot_fills_from_background_thread(self):
+        c = _FakeClient()
+        p = StudioPoller(c, interval=0.02)
+        p.start()
+        try:
+            deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < deadline:
+                d = p.snapshot()
+                if d.get("tracks"):
+                    break
+                _time.sleep(0.02)
+            d = p.snapshot()
+            self.assertEqual(d["tracks"], [{"id": 1, "title": "t"}])
+            self.assertEqual(d["jobs"], [])
+            self.assertEqual(d["sys"], {"cpu": 5})
+            self.assertTrue(d["ts"] > 0)
+        finally:
+            p.stop()
+
+    def test_offline_backend_keeps_none(self):
+        class Dead:
+            def tracks(self):
+                raise RuntimeError("no")
+
+            def sysload(self):
+                raise RuntimeError("no")
+
+            def engines(self):
+                raise RuntimeError("no")
+
+        p = StudioPoller(Dead(), interval=0.02)
+        p.start()
+        try:
+            deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < deadline and p.snapshot().get("ts") == 0.0:
+                _time.sleep(0.02)
+            d = p.snapshot()
+            self.assertIsNone(d["tracks"])
+            self.assertIsNone(d["sys"])
+        finally:
+            p.stop()
+
+    def test_kick_fetches_immediately(self):
+        c = _FakeClient()
+        p = StudioPoller(c, interval=3600.0)
+        p.start()
+        try:
+            p.kick()
+            deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < deadline and p.snapshot().get("ts") == 0.0:
+                _time.sleep(0.02)
+            self.assertGreater(c.n, 0)
+        finally:
+            p.stop()
 
 
 if __name__ == "__main__":

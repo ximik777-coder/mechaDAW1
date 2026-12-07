@@ -7,6 +7,9 @@ The PySide6 UI (suno_app.py) uses it for every request.
 
 import json
 import os
+import re
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -126,6 +129,85 @@ class StudioClient:
 
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
+
+
+def job_progress(stage):
+    """Progress percent (0-100) parsed from a job stage string, or None.
+
+    Backend stages look like 'Кусок 3/8 (Verse): вокал', 'План: 8 кусков',
+    '🕷 Гибрид: ...', 'Ошибка: ...'. None means 'busy, unknown progress'.
+    """
+    if not stage:
+        return None
+    m = re.search(r"Кусок\s+(\d+)\s*/\s*(\d+)", str(stage))
+    if m and int(m.group(2)) > 0:
+        return max(2, min(100, int(int(m.group(1)) * 100 / int(m.group(2)))))
+    if "Ошибка" in str(stage):
+        return None
+    if "План" in str(stage):
+        return 3
+    if "Гибрид" in str(stage):
+        return 5
+    return None
+
+
+class StudioPoller:
+    """Background poller so the Qt UI thread never blocks on HTTP.
+
+    Collects tracks/jobs, sysload and (less often) engine info into a
+    snapshot dict; the UI reads snapshot() from a 1 s timer and only paints.
+    """
+
+    def __init__(self, client, interval=2.5):
+        self.client = client
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._data = {"tracks": None, "jobs": None, "sys": None, "engines": None, "ts": 0.0}
+        self._stop = threading.Event()
+        self._kick = threading.Event()
+        self._thread = None
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._data)
+
+    def kick(self):
+        self._kick.set()
+
+    def start(self):
+        if self._thread is None:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._kick.set()
+
+    def _loop(self):
+        eng_tick = 0
+        while not self._stop.is_set():
+            self._kick.wait(self.interval)
+            self._kick.clear()
+            if self._stop.is_set():
+                break
+            d = {"ts": time.time()}
+            try:
+                d["tracks"], d["jobs"] = self.client.tracks()
+            except Exception:
+                d["tracks"], d["jobs"] = None, None
+            try:
+                d["sys"] = self.client.sysload()
+            except Exception:
+                d["sys"] = None
+            eng_tick += 1
+            if eng_tick % 6 == 1:
+                try:
+                    d["engines"] = self.client.engines()
+                except Exception:
+                    d["engines"] = None
+            with self._lock:
+                self._data = d
 
     def profiles_set(self, name):
         return self._req("POST", "/api/profiles", {"name": name})

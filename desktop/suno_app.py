@@ -16,7 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from bridge import StudioClient, StudioError  # noqa: E402
+from bridge import StudioClient, StudioError, StudioPoller, job_progress  # noqa: E402
 from theme import QSS, ACCENT  # noqa: E402
 from widgets import (GpuDashboard, MixerPanel, SpectrumView,
                      TrackDelegate, EQCurve)  # noqa: E402
@@ -27,8 +27,8 @@ from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSlider, QVBoxLayout, QWidget)
+    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget)
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -622,7 +622,11 @@ class MainWindow(QMainWindow):
         self.jobs = []
         self.selected_id = None
         self.setWindowTitle("Suno Local Studio")
-        self.resize(780, 560)
+        self.resize(1280, 820)
+        st = QSettings("SunoLocal", "Studio")
+        geom = st.value("hub/geometry")
+        if geom is not None:
+            self.restoreGeometry(geom)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -654,10 +658,21 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.hw)
         root.addLayout(srow)
 
-        self._wins = {}
+        # --- generation progress row ---
+        jrow = QHBoxLayout()
+        self.job_lab = QLabel("")
+        self.job_lab.setObjectName("muted")
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.setFixedHeight(14)
+        self.pbar.setTextVisible(False)
+        self.pbar.hide()
+        jrow.addWidget(self.job_lab, 1)
+        jrow.addWidget(self.pbar, 2)
+        root.addLayout(jrow)
 
         self.create_panel = CreatePanel(self)
-        self._window("create", "Создать песню", self.create_panel, (460, 700))
 
         mid = QWidget()
         mlay = QVBoxLayout(mid)
@@ -688,7 +703,7 @@ class MainWindow(QMainWindow):
         self.tracks_list.itemSelectionChanged.connect(self.on_select)
         self.tracks_list.itemDoubleClicked.connect(lambda *_: self.play_sel())
         mlay.addWidget(self.tracks_list, 1)
-        self._window("library", "Очередь и библиотека", mid, (540, 680))
+        self.mid_panel = mid
 
         right = QWidget()
         rlay = QVBoxLayout(right)
@@ -707,11 +722,11 @@ class MainWindow(QMainWindow):
         self.con = ConstructorPanel(self)
         self.eff = EffectsPanel(self)
         prow = QHBoxLayout()
-        prow.addWidget(QLabel("Профиль:"))
         self.profile_box = QComboBox()
         self.profile_box.setToolTip("VRAM Guardian: кап кусков, перерывы движка и резерв видеопамяти")
         self.profile_box.activated.connect(self._on_profile_changed)
-        prow.addWidget(self.profile_box, 1)
+        srow.addWidget(QLabel("Профиль:"))
+        srow.addWidget(self.profile_box)
         self.repair_btn = QPushButton("🩺 Диагностика аудио")
         self.repair_btn.setObjectName("ghost")
         self.repair_btn.clicked.connect(self.open_repair)
@@ -742,9 +757,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.proj_btn)
         rlay.addWidget(self.env_btn)
         rlay.addWidget(self.bench_btn)
-        self._window("con", "Конструктор", self.con, (460, 560))
-        self._window("eff", "Эффекты", self.eff, (420, 660))
-        self._window("track", "Трек: инфо + QC", right, (480, 720))
+        self.track_panel = right
 
         # --- DAW area: timeline + mixer ---
         daww = QWidget()
@@ -755,29 +768,31 @@ class MainWindow(QMainWindow):
         self.mixer.setFixedWidth(300)
         daw.addWidget(self.timeline_w, 1)
         daw.addWidget(self.mixer)
-        self._window("daw", "DAW: таймлайн + микшер", daww, (1000, 420))
+        self.daw_panel = daww
         self.timeline_w.on_play_chunk = self.play_url
         self.timeline_w.on_seek = lambda s: self.player.setPosition(int(s * 1000)) if self.player else None
         self.timeline_w.on_repaint = lambda c: self.repaint_chunk_no(c.get("chunk"))
         self.timeline_w.on_repaint_chunk = self.timeline_w.on_repaint
 
-        # --- hub: big buttons ---
-        grid = QGridLayout()
-        hub_btns = [("Создать песню", "create"),
-                    ("Очередь и библиотека", "library"),
-                    ("Трек: инфо + QC", "track"),
-                    ("DAW: таймлайн + микшер", "daw"),
-                    ("Конструктор", "con"),
-                    ("Эффекты", "eff")]
-        for n, (text, key) in enumerate(hub_btns):
-            b = QPushButton(text)
-            b.setMinimumHeight(48)
-            b.clicked.connect(lambda _=False, k=key: self.toggle_win(k))
-            grid.addWidget(b, n // 2, n % 2)
-        grid.addWidget(QLabel("Профиль (VRAM Guardian):"), 3, 0)
-        grid.addWidget(self.profile_box, 3, 1)
-        root.addLayout(grid)
-        root.addStretch(1)
+        # --- monolith: all panels as tabs, no floating windows ---
+        tabs = QTabWidget()
+        stud = QSplitter(Qt.Horizontal)
+        stud.addWidget(self.create_panel)
+        stud.addWidget(self.mid_panel)
+        stud.setStretchFactor(0, 0)
+        stud.setStretchFactor(1, 1)
+        stud.setSizes([460, 800])
+        tabs.addTab(stud, "🎛 Студия")
+        trk = QSplitter(Qt.Horizontal)
+        trk.addWidget(self.track_panel)
+        trk.addWidget(self.con)
+        trk.setStretchFactor(0, 1)
+        trk.setStretchFactor(1, 0)
+        trk.setSizes([560, 460])
+        tabs.addTab(trk, "🧩 Трек")
+        tabs.addTab(self.daw_panel, "🎚 DAW")
+        tabs.addTab(self.eff, "✨ Эффекты")
+        root.addWidget(tabs, 1)
 
         # --- player bar (Spotify-style) ---
         prow = QHBoxLayout()
@@ -824,44 +839,18 @@ class MainWindow(QMainWindow):
         self.tl_bpm = 120
         self.gpu_win = None
 
+        self._last_list_sig = None
+        self._poll = StudioPoller(StudioClient(timeout=6))
+        self._poll.start()
         self.refresh()
         self._load_profiles()
-        self.t_refresh = QTimer(self)
-        self.t_refresh.timeout.connect(self.refresh)
-        self.t_refresh.start(3000)
-        self.t_sys = QTimer(self)
-        self.t_sys.timeout.connect(self.sysload)
-        self.t_sys.start(2000)
-        self.sysload()
-
-    def _window(self, key, title, widget, size):
-        dlg = QDialog(self)
-        dlg.setWindowTitle(title)
-        dlg.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint
-                           | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
-        dlg.resize(*size)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.addWidget(widget)
-        self._wins[key] = dlg
-        return dlg
-
-    def toggle_win(self, key):
-        dlg = self._wins.get(key)
-        if dlg is None:
-            return
-        if dlg.isVisible():
-            dlg.hide()
-        else:
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
+        self.t_ui = QTimer(self)
+        self.t_ui.timeout.connect(self._ui_tick)
+        self.t_ui.start(1000)
 
     def closeEvent(self, ev):
         st = QSettings("SunoLocal", "Studio")
         st.setValue("hub/geometry", self.saveGeometry())
-        for dlg in list(getattr(self, "_wins", {}).values()):
-            dlg.close()
         super().closeEvent(ev)
 
     # ---------- data ----------
@@ -874,53 +863,88 @@ class MainWindow(QMainWindow):
             return f" · кусков без передышки: {n}"
         return f" · передышка {n}/{every}"
 
+    def kick_refresh(self):
+        """Fetch fresh data right away, then paint it as soon as it lands."""
+        self._poll.kick()
+        QTimer.singleShot(600, self.refresh)
+
+    def _ui_tick(self):
+        self.refresh()
+        self.sysload()
+
+    def _update_job_bar(self):
+        if not self.jobs:
+            self.pbar.hide()
+            self.job_lab.setText("")
+            return
+        j = self.jobs[0]
+        stage = str(j.get("stage") or "")
+        self.job_lab.setText(f"{j.get('title', '')}: {stage}")
+        pct = job_progress(stage)
+        if pct is None:
+            self.pbar.setRange(0, 0)
+            self.pbar.setValue(0)
+        else:
+            self.pbar.setRange(0, 100)
+            self.pbar.setValue(pct)
+        self.pbar.show()
+
     def refresh(self):
-        try:
-            self.tracks, self.jobs = self.client.tracks()
-        except Exception:
+        d = self._poll.snapshot()
+        tracks, jobs = d.get("tracks"), d.get("jobs")
+        if tracks is None:
             self.dot.setStyleSheet("color:#d94854;")
             self.stat.setText("Бэкенд не отвечает — запусти start_suno.bat")
+            self.pbar.hide()
+            self.job_lab.setText("")
             return
-        if any(j.get("yue_ok") for j in self.jobs) or self.client.online():
+        eng = (d.get("engines") or {}).get("engines") or []
+        yue_healthy = bool(eng and eng[0].get("healthy"))
+        if any(j.get("yue_ok") for j in jobs) or yue_healthy:
             self.dot.setStyleSheet("color:#34b37a;")
             self.stat.setText("Онлайн" + self._breather_suffix())
         else:
             self.dot.setStyleSheet("color:#eab308;")
             self.stat.setText("Студия работает, движок 8087 спит — запусти start_suno.bat")
+        self.jobs = jobs
+        self._update_job_bar()
+        sig = tuple((j.get("id"), j.get("title"), j.get("stage")) for j in jobs)
+        if sig != self._last_list_sig:
+            self._last_list_sig = sig
+            self.jobs_list.clear()
+            for j in jobs:
+                it = QListWidgetItem(f"⏳ {j.get('title', '')} — {j.get('stage', '')} (двойной клик = отмена)")
+                self.jobs_list.addItem(it)
         sel = self.selected_id
-        self.jobs_list.clear()
-        for j in self.jobs:
-            it = QListWidgetItem(f"⏳ {j.get('title', '')} — {j.get('stage', '')} (двойной клик = отмена)")
-            self.jobs_list.addItem(it)
-        self.tracks_list.blockSignals(True)
-        self.tracks_list.clear()
-        for t in self.tracks:
-            sub = f"{t.get('format', '')} • {t.get('duration', 0)}s"
-            if t.get("version"):
-                sub += f" • v{t['version']}"
-            meta = {"id": t["id"], "title": t["title"], "sub": sub, "liked": bool(t.get("liked"))}
-            it = QListWidgetItem()
-            it.setData(Qt.UserRole, meta)
-            self.tracks_list.addItem(it)
-            if t["id"] == sel:
-                it.setSelected(True)
-        self.tracks_list.blockSignals(False)
-        if sel and not any(t["id"] == sel for t in self.tracks):
+        lsig = tuple((t["id"], t.get("title"), t.get("format"), t.get("duration"),
+                      t.get("version"), bool(t.get("liked"))) for t in tracks)
+        if lsig != getattr(self, "_last_tracks_sig", None):
+            self._last_tracks_sig = lsig
+            self.tracks = tracks
+            self.tracks_list.blockSignals(True)
+            self.tracks_list.clear()
+            for t in tracks:
+                sub = f"{t.get('format', '')} • {t.get('duration', 0)}s"
+                if t.get("version"):
+                    sub += f" • v{t['version']}"
+                meta = {"id": t["id"], "title": t["title"], "sub": sub, "liked": bool(t.get("liked"))}
+                it = QListWidgetItem()
+                it.setData(Qt.UserRole, meta)
+                self.tracks_list.addItem(it)
+                if t["id"] == sel:
+                    it.setSelected(True)
+            self.tracks_list.blockSignals(False)
+        if sel and not any(t["id"] == sel for t in tracks):
             self.selected_id = None
 
     def sysload(self):
-        try:
-            d = self.client.sysload()
-        except Exception:
+        d = self._poll.snapshot().get("sys")
+        if not d:
             return
-        self._eng_tick = getattr(self, "_eng_tick", 0) + 1
-        if self._eng_tick % 6 == 1:
-            try:
-                e = self.client.engines()
-                self._breather_info = (int(e.get("chunks_since_restart") or 0),
-                                       int(e.get("breather_every") or 0))
-            except Exception:
-                pass
+        e = self._poll.snapshot().get("engines")
+        if e:
+            self._breather_info = (int(e.get("chunks_since_restart") or 0),
+                                   int(e.get("breather_every") or 0))
         parts = []
         parts.append(f"CPU {d['cpu']}%" if d.get("cpu") is not None else "CPU n/a")
         if d.get("ram"):
@@ -943,7 +967,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Create", str(e))
             return
         self.create_panel.title.setText("")
-        self.refresh()
+        self.kick_refresh()
 
     def cancel_job(self, it):
         row = self.jobs_list.row(it)
@@ -952,7 +976,7 @@ class MainWindow(QMainWindow):
                 self.client.cancel(self.jobs[row]["id"])
             except Exception:
                 pass
-            self.refresh()
+            self.kick_refresh()
 
     def change_maxseq(self):
         v, ok = QInputDialog.getInt(self, "max-seq",
@@ -974,7 +998,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "max-seq", f"Ошибка: {e}")
         finally:
             self.seq_btn.setEnabled(True)
-        self.refresh()
+        self.kick_refresh()
 
     def _current_max_seq(self):
         try:
@@ -1003,7 +1027,7 @@ class MainWindow(QMainWindow):
             self.eng_btn.setEnabled(True)
         if ok:
             QMessageBox.information(self, "Движок", "Движок перезапущен и здоров. 🟢")
-        self.refresh()
+        self.kick_refresh()
 
     # ---------- daw ----------
     def msg(self, title, text):
@@ -1039,7 +1063,7 @@ class MainWindow(QMainWindow):
             return
         self.mixer.apply_btn.setEnabled(True)
         self.msg("Микшер", f"Готово: версия v{r.get('version')} собрана с фейдерами ({r.get('duration')}s).")
-        self.refresh()
+        self.kick_refresh()
 
     def on_select(self):
         items = self.tracks_list.selectedItems()
@@ -1095,7 +1119,7 @@ class MainWindow(QMainWindow):
                 self.client.like(self.selected_id)
             except Exception:
                 pass
-            self.refresh()
+            self.kick_refresh()
 
     def delete_sel(self):
         t = self._track()
@@ -1108,7 +1132,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self.selected_id = None
-        self.refresh()
+        self.kick_refresh()
 
     def download_sel(self):
         t = self._track()
@@ -1261,7 +1285,7 @@ class MainWindow(QMainWindow):
         self.eff.apply_btn.setEnabled(True)
         eq_txt = f", EQ {eqd['low']:+.1f}/{eqd['mid']:+.1f}/{eqd['high']:+.1f} dB" if eqd else ""
         self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s{eq_txt} собрана.")
-        self.refresh()
+        self.kick_refresh()
 
     def repaint_selected(self):
         it = self.i_qc.currentItem()
