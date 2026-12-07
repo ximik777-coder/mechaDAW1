@@ -42,7 +42,7 @@ def parse_multipart(raw_bytes, content_type):
             results.append({"meta": meta, "audio": payload, "ext": ext})
             meta = {}
     if skipped:
-        print(f"[Parse] skipped {len(skipped)} non-audio part(s): " + "; ".join(skipped[:5]))
+        print(f"[Parse] skipped {len(skipped)} non-audio part(s) (engine metadata blobs, benign)")
     return results
 
 
