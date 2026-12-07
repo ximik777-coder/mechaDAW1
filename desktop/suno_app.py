@@ -9,6 +9,7 @@ Run:  python desktop/suno_app.py   (backend must be up, e.g. via launcher)
 Requires:  pip install PySide6
 """
 
+import concurrent.futures as cf
 import os
 import subprocess
 import sys
@@ -327,17 +328,14 @@ class RepairDialog(QDialog):
                          if it["type"] == "click" and it.get("where") == "final"})
         if not clicks:
             return
-        self.fix_btn.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            r = self.app.client.repair_apply(self.track["id"], clicks)
-        except Exception as e:
-            self.fix_btn.setEnabled(True)
-            QMessageBox.warning(self, "Диагностика", str(e))
-            return
-        self.fix_btn.setEnabled(True)
-        self.app.msg("Диагностика", f"Починено щелчков: {r.get('fixed')} — версия v{r.get('version')}.")
-        self._load()
+        def _fix_done(r):
+            self.app.msg("Диагностика", f"Починено щелчков: {r.get('fixed')} — версия v{r.get('version')}.")
+            self._load()
+
+        self.app.run_bg(lambda: self.app.client.repair_apply(self.track["id"], clicks),
+                        on_done=_fix_done,
+                        on_error=lambda e: QMessageBox.warning(self, "Диагностика", str(e)),
+                        busy="Диагностика: ремонт щелчков...", btn=self.fix_btn)
 
 
 class ScoreDialog(QDialog):
@@ -851,6 +849,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev):
         st = QSettings("SunoLocal", "Studio")
         st.setValue("hub/geometry", self.saveGeometry())
+        pool = getattr(self, "_bg_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(ev)
 
     # ---------- data ----------
@@ -862,6 +863,37 @@ class MainWindow(QMainWindow):
         if every <= 0:
             return f" · кусков без передышки: {n}"
         return f" · передышка {n}/{every}"
+
+    def run_bg(self, fn, on_done=None, on_error=None, busy="", btn=None):
+        """Run fn() in a worker thread; poll via QTimer so the window stays
+        responsive during minute-long backend calls (engine restart, max-seq,
+        rebuild, downloads). on_done/on_error run in the UI thread."""
+        pool = getattr(self, "_bg_pool", None)
+        if pool is None:
+            pool = self._bg_pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg")
+        if btn is not None:
+            btn.setEnabled(False)
+        if busy:
+            self.stat.setText(busy)
+        fut = pool.submit(fn)
+
+        def poll():
+            if not fut.done():
+                QTimer.singleShot(150, poll)
+                return
+            if btn is not None:
+                btn.setEnabled(True)
+            self.stat.setText("Готово")
+            err = fut.exception()
+            if err is not None:
+                if on_error:
+                    on_error(err)
+                else:
+                    QMessageBox.warning(self, "Ошибка", str(err))
+                return
+            if on_done:
+                on_done(fut.result())
+        poll()
 
     def kick_refresh(self):
         """Fetch fresh data right away, then paint it as soon as it lands."""
@@ -990,20 +1022,19 @@ class MainWindow(QMainWindow):
                                     int(self._current_max_seq()), 2048, 32768, 1024)
         if not ok:
             return
-        self.seq_btn.setEnabled(False)
-        self.stat.setText(f"max-seq -> {v}: перезапуск движка... (1-3 мин)")
-        QApplication.processEvents()
-        try:
-            r = self.client.engine_maxseq(v)
-            if not r.get("ok"):
-                QMessageBox.warning(self, "max-seq", r.get("error") or "не применилось")
-            else:
+        def _maxseq_done(r):
+            if r.get("ok"):
                 QMessageBox.information(self, "max-seq", f"max-seq = {v} применено, движок перезапущен. 🟢")
-        except Exception as e:
+            else:
+                QMessageBox.warning(self, "max-seq", r.get("error") or "не применилось")
+            self.kick_refresh()
+
+        def _maxseq_err(e):
             QMessageBox.warning(self, "max-seq", f"Ошибка: {e}")
-        finally:
-            self.seq_btn.setEnabled(True)
-        self.kick_refresh()
+            self.kick_refresh()
+
+        self.run_bg(lambda: self.client.engine_maxseq(v), on_done=_maxseq_done, on_error=_maxseq_err,
+                    busy=f"max-seq -> {v}: перезапуск движка... (1-3 мин, окно живое)", btn=self.seq_btn)
 
     def _current_max_seq(self):
         try:
@@ -1020,19 +1051,17 @@ class MainWindow(QMainWindow):
                                 "Перезапустить yue-server? Модель загрузится заново (1-3 мин)."
                                 ) != QMessageBox.StandardButton.Yes:
             return
-        self.eng_btn.setEnabled(False)
-        self.stat.setText("Перезапуск движка... (1-3 мин, не закрывай студию)")
-        QApplication.processEvents()
-        ok = False
-        try:
-            ok = bool(self.client.engine_restart().get("ok"))
-        except Exception as e:
+        def _restart_done(r):
+            if r.get("ok"):
+                QMessageBox.information(self, "Движок", "Движок перезапущен и здоров. 🟢")
+            self.kick_refresh()
+
+        def _restart_err(e):
             QMessageBox.warning(self, "Движок", f"Ошибка перезапуска: {e}")
-        finally:
-            self.eng_btn.setEnabled(True)
-        if ok:
-            QMessageBox.information(self, "Движок", "Движок перезапущен и здоров. 🟢")
-        self.kick_refresh()
+            self.kick_refresh()
+
+        self.run_bg(lambda: self.client.engine_restart(), on_done=_restart_done, on_error=_restart_err,
+                    busy="Перезапуск движка... (1-3 мин, окно живое)", btn=self.eng_btn)
 
     # ---------- daw ----------
     def msg(self, title, text):
@@ -1058,17 +1087,11 @@ class MainWindow(QMainWindow):
         if not any(abs(v - 1.0) > 1e-6 for v in gains.values()):
             self.msg("Микшер", "Все фейдеры на 1.0 — менять нечего.")
             return
-        self.mixer.apply_btn.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            r = self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop), gains)
-        except Exception as e:
-            self.mixer.apply_btn.setEnabled(True)
-            QMessageBox.warning(self, "Микшер", str(e))
-            return
-        self.mixer.apply_btn.setEnabled(True)
-        self.msg("Микшер", f"Готово: версия v{r.get('version')} собрана с фейдерами ({r.get('duration')}s).")
-        self.kick_refresh()
+        self.run_bg(lambda: self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop), gains),
+                    on_done=lambda r: (self.msg("Микшер", f"Готово: версия v{r.get('version')} собрана с фейдерами ({r.get('duration')}s)."),
+                                       self.kick_refresh()),
+                    on_error=lambda e: QMessageBox.warning(self, "Микшер", str(e)),
+                    busy="Микшер: пересборка трека...", btn=self.mixer.apply_btn)
 
     def on_select(self):
         items = self.tracks_list.selectedItems()
@@ -1146,11 +1169,10 @@ class MainWindow(QMainWindow):
         dest, _ = QFileDialog.getSaveFileName(self, "Сохранить WAV", t["title"] + ".wav", "WAV (*.wav)")
         if not dest:
             return
-        try:
-            self.client.download(t.get("url", ""), dest)
-            QMessageBox.information(self, "Скачать", "Сохранено: " + dest)
-        except Exception as e:
-            QMessageBox.warning(self, "Скачать", str(e))
+        self.run_bg(lambda: self.client.download(t.get("url", ""), dest),
+                    on_done=lambda _: QMessageBox.information(self, "Скачать", "Сохранено: " + dest),
+                    on_error=lambda e: QMessageBox.warning(self, "Скачать", str(e)),
+                    busy=f"Скачивание: {t.get('title', '')}...")
 
     def open_repair(self):
         t = self._track()
@@ -1276,21 +1298,13 @@ class MainWindow(QMainWindow):
         if fade_in <= 0 and fade_out <= 0 and not eqd:
             self.msg("Эффекты", "Все эффекты на нуле — менять нечего.")
             return
-        self.eff.apply_btn.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            gains = self.mixer.gains()
-            r = self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop),
-                                    {k: v for k, v in gains.items() if abs(v - 1.0) > 1e-6},
-                                    fade_in=fade_in, fade_out=fade_out, eq=eqd)
-        except Exception as e:
-            self.eff.apply_btn.setEnabled(True)
-            QMessageBox.warning(self, "Эффекты", str(e))
-            return
-        self.eff.apply_btn.setEnabled(True)
-        eq_txt = f", EQ {eqd['low']:+.1f}/{eqd['mid']:+.1f}/{eqd['high']:+.1f} dB" if eqd else ""
-        self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s{eq_txt} собрана.")
-        self.kick_refresh()
+        gains = {k: v for k, v in self.mixer.gains().items() if abs(v - 1.0) > 1e-6}
+        self.run_bg(lambda: self.client.rebuild(t["id"], self.con.order, sorted(self.con.drop), gains,
+                                                fade_in=fade_in, fade_out=fade_out, eq=eqd),
+                    on_done=lambda r: (self.msg("Эффекты", f"Готово: версия v{r.get('version')} с фейдами {fade_in:.1f}s/{fade_out:.1f}s собрана."),
+                                       self.kick_refresh()),
+                    on_error=lambda e: QMessageBox.warning(self, "Эффекты", str(e)),
+                    busy="Эффекты: пересборка трека...", btn=self.eff.apply_btn)
 
     def repaint_selected(self):
         it = self.i_qc.currentItem()
