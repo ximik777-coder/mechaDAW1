@@ -873,11 +873,12 @@ class MainWindow(QMainWindow):
         self.sysload()
 
     def _update_job_bar(self):
-        if not self.jobs:
+        live = [j for j in self.jobs if not (j.get("dead") or j.get("failed_at"))]
+        if not live:
             self.pbar.hide()
             self.job_lab.setText("")
             return
-        j = self.jobs[0]
+        j = live[0]
         stage = str(j.get("stage") or "")
         self.job_lab.setText(f"{j.get('title', '')}: {stage}")
         pct = job_progress(stage)
@@ -913,7 +914,11 @@ class MainWindow(QMainWindow):
             self._last_list_sig = sig
             self.jobs_list.clear()
             for j in jobs:
-                it = QListWidgetItem(f"⏳ {j.get('title', '')} — {j.get('stage', '')} (двойной клик = отмена)")
+                dead = bool(j.get("dead") or j.get("failed_at"))
+                mark, hint = ("☠", "двойной клик = убрать") if dead else ("⏳", "двойной клик = отмена")
+                it = QListWidgetItem(f"{mark} {j.get('title', '')} — {j.get('stage', '')} ({hint})")
+                if dead:
+                    it.setForeground(QColor("#848d9a"))
                 self.jobs_list.addItem(it)
         sel = self.selected_id
         lsig = tuple((t["id"], t.get("title"), t.get("format"), t.get("duration"),

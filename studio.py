@@ -303,6 +303,9 @@ def _jobs_snapshot():
         with _jobs_db() as con:
             now = time.time()
             for jid, j in list(ACTIVE_JOBS.items()):
+                if j.get("dead"):
+                    con.execute("DELETE FROM jobs WHERE id=?", (jid,))
+                    continue
                 slim = {k: v for k, v in j.items() if k != "log"}
                 con.execute("INSERT OR REPLACE INTO jobs (id, data, updated) VALUES (?,?,?)",
                             (jid, json.dumps(slim, ensure_ascii=False), now))
@@ -325,6 +328,7 @@ def _jobs_restore():
                 continue
             j["stage"] = "Прервано перезапуском студии"
             j["failed_at"] = time.time()
+            j["dead"] = True
             ACTIVE_JOBS[jid] = j
         if rows:
             print(f"[Jobs] restored {len(rows)} interrupted job(s) as 'Прервано'")
@@ -419,11 +423,16 @@ async def check_health():
     return {"status": "offline", "gpu": "Сервер движка не отвечает",
             "version": STUDIO_VERSION}
 
+def _purge_dead_jobs():
+    """Failed jobs linger 15 min; restored 'dead' zombies only 60 s, then vanish."""
+    now = time.time()
+    for k in [k for k, v in list(ACTIVE_JOBS.items())
+              if v.get("failed_at") and now - v["failed_at"] > (60 if v.get("dead") else 900)]:
+        ACTIVE_JOBS.pop(k, None)
+
 @app.get("/api/tracks")
 async def api_tracks():
-    now = time.time()
-    for k in [k for k, v in ACTIVE_JOBS.items() if v.get("failed_at") and now - v["failed_at"] > 900]:
-        ACTIVE_JOBS.pop(k, None)
+    _purge_dead_jobs()
     return {"tracks": load_tracks(), "active_jobs": list(ACTIVE_JOBS.values())}
 
 @app.post("/api/tracks/{track_id}/like")
