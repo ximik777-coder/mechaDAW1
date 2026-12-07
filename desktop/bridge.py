@@ -7,6 +7,7 @@ The PySide6 UI (suno_app.py) uses it for every request.
 
 import json
 import os
+import urllib.error
 import urllib.request
 
 
@@ -24,13 +25,31 @@ class StudioClient:
         req = urllib.request.Request(self.base + path, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            payload = r.read()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                payload = r.read()
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+                j = json.loads(detail)
+                detail = j.get("detail") or detail
+            except Exception:
+                pass
+            raise StudioError(f"HTTP {e.code} {path}: {detail or e.reason}") from None
+        except urllib.error.URLError as e:
+            raise StudioError(
+                f"Бэкенд не отвечает ({e.reason}). Запусти: python launcher.py") from None
+        except OSError as e:
+            raise StudioError(f"Ошибка соединения: {e}") from None
         if raw:
             return payload
         if not payload:
             return {}
-        return json.loads(payload.decode("utf-8"))
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise StudioError(f"Мусорный ответ от бэкенда {path}: {e}") from None
 
     # --- status ---
     def health(self):

@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
+from version import STUDIO_VERSION
 import benchmark as _benchmark
 import environment_check as _envcheck
 import eq as _eq
@@ -411,10 +412,12 @@ async def check_health():
         async with aiohttp.ClientSession() as session:
             async with session.get(f"{YUE_BASE}/health", timeout=2) as resp:
                 if resp.status == 200:
-                    return {"status": "online", "gpu": "NVIDIA RTX 3050 CUDA"}
+                    return {"status": "online", "gpu": "NVIDIA RTX 3050 CUDA",
+                            "version": STUDIO_VERSION}
     except Exception:
         pass
-    return {"status": "offline", "gpu": "Сервер движка не отвечает"}
+    return {"status": "offline", "gpu": "Сервер движка не отвечает",
+            "version": STUDIO_VERSION}
 
 @app.get("/api/tracks")
 async def api_tracks():
@@ -2292,5 +2295,6 @@ def open_browser():
     webbrowser.open("http://127.0.0.1:8088")
 
 if __name__ == "__main__":
+    print(f"[Studio] Suno Local Studio v{STUDIO_VERSION} -> http://127.0.0.1:8088")
     threading.Thread(target=open_browser, daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=8088, log_level="warning")

@@ -15,8 +15,10 @@ Usage:
 """
 
 import argparse
+import atexit
 import ctypes
 import importlib.util
+import json
 import environment_check as _envcheck
 import os
 import shutil
@@ -26,6 +28,8 @@ import subprocess
 import sys
 import time
 import urllib.request
+
+from version import STUDIO_VERSION
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(BASE, "logs")
@@ -164,6 +168,16 @@ def _cuda_dlls_missing():
     if not os.path.isdir(d):
         return list()
     return [dll for dll in CUDA_DLLS if not os.path.exists(os.path.join(d, dll))]
+
+
+def _running_version(port, path):
+    """Version stamp of the process that already owns the port ('' if unknown)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            return (d or {}).get("version") or ""
+    except Exception:
+        return ""
 
 
 def _free_port(port):
@@ -338,8 +352,10 @@ def _alive(pid):
         return False
 
 
-def stop_all(procs=None):
+def stop_all(procs=None, grace=None):
     """Terminate children (given or from pid files). Safe to call twice."""
+    if grace is None:
+        grace = STOP_GRACE_S
     targets = list()
     for p in (procs or list()):
         targets.append((getattr(p, "pid", 0), p))
@@ -356,7 +372,7 @@ def stop_all(procs=None):
                 os.kill(pid, signal.SIGTERM)
         except Exception:
             pass
-    deadline = time.monotonic() + STOP_GRACE_S
+    deadline = time.monotonic() + grace
     for pid, proc in targets:
         while _alive(pid) and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -376,6 +392,34 @@ def stop_all(procs=None):
                     os.remove(os.path.join(LOG_DIR, fn))
                 except Exception:
                     pass
+
+
+_ACTIVE_PROCS = list()
+
+
+def _console_ctrl(etype):
+    """Windows console handler: CTRL_CLOSE_EVENT / CTRL_LOGOFF_EVENT /
+    CTRL_SHUTDOWN_EVENT. The finally-block in cmd_run never runs when the
+    console window is closed with the X button, so stop children here.
+    Windows force-terminates us ~5s after this handler starts, hence the
+    short grace period."""
+    try:
+        stop_all(_ACTIVE_PROCS, grace=3.0)
+    except Exception:
+        pass
+    return False
+
+
+def _install_console_cleanup():
+    atexit.register(stop_all, _ACTIVE_PROCS)
+    if os.name != "nt":
+        return
+    try:
+        handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(_console_ctrl)
+        if ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True):
+            globals()["_CONSOLE_HANDLER"] = handler
+    except Exception:
+        pass
 
 
 def cmd_check(specs):
@@ -433,6 +477,7 @@ def cmd_run(specs, desktop=False):
     os.makedirs(LOG_DIR, exist_ok=True)
     with open(os.path.join(LOG_DIR, "launcher.pid"), "w") as f:
         f.write(str(os.getpid()))
+    _install_console_cleanup()
     if desktop:
         for spc in specs:
             if spc["port"] == 8088:
@@ -448,8 +493,16 @@ def cmd_run(specs, desktop=False):
                 continue
             if port_listening(spc["port"]):
                 if _http_ok(f"http://127.0.0.1:{spc['port']}{spc['path']}"):
-                    print(f"  [OK] {spc['name']}: port {spc['port']} already healthy - reusing")
-                    continue
+                    if spc["port"] == 8088 and _running_version(spc["port"], spc["path"]) != STUDIO_VERSION:
+                        print("  [!!] Studio: port 8088 serves an OLD build (stale process from a previous install)")
+                        print("  [..] stopping it and starting the current code")
+                        _free_port(spc["port"])
+                        if port_listening(spc["port"]):
+                            print("  [!!] port 8088 still busy - close old windows or run: python launcher.py --stop")
+                            continue
+                    else:
+                        print(f"  [OK] {spc['name']}: port {spc['port']} already healthy - reusing")
+                        continue
                 print(f"  [!!] {spc['name']}: port {spc['port']} busy but not healthy - clearing stale process")
                 _free_port(spc["port"])
                 if port_listening(spc["port"]):
@@ -459,6 +512,7 @@ def cmd_run(specs, desktop=False):
                     continue
             proc = start_proc(spc)
             procs.append((proc, spc))
+            _ACTIVE_PROCS.append(proc)
             wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
             hint = ""
             if spc["port"] == 8087:
@@ -511,6 +565,7 @@ def cmd_run(specs, desktop=False):
                     procs.remove((p, spc))
                     np = start_proc(spc)
                     procs.append((np, spc))
+                    _ACTIVE_PROCS.append(np)
                     if wait_health(spc["port"], spc["path"], np, ENGINE_WAIT_S, spc["name"],
                                    "auto-restart: reloading model into VRAM (1-3 min)"):
                         print(f"  [OK] {spc['name']}: healthy again on port {spc['port']}")
