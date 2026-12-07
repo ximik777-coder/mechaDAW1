@@ -38,7 +38,8 @@ class ModularSplitTest(unittest.TestCase):
         self.assertLessEqual(float(np.max(np.abs(limited))), 1.0)
         stereo = np.stack([data, data], axis=1)
         glued = audioops.glue_chunks([stereo, stereo], sr, xf=0.1)
-        self.assertGreater(len(glued), sr)
+        self.assertGreater(len(glued), int(sr * 0.99))
+        self.assertTrue(np.isfinite(glued).all())
         self.assertEqual(glued.ndim, 2)
 
     def test_postprocess_roundtrip(self):

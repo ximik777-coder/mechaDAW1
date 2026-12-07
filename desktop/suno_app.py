@@ -22,7 +22,7 @@ from theme import QSS, ACCENT  # noqa: E402
 from widgets import (GpuDashboard, MixerPanel, SpectrumView,
                      TrackDelegate, EQCurve)  # noqa: E402
 from widgets_kenny import SectionTimelineWidget  # noqa: E402
-from planner import parse_bpm  # noqa: E402
+from planner import parse_bpm, section_duration  # noqa: E402
 from PySide6.QtCore import Qt, QSettings, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -207,6 +207,14 @@ class CreatePanel(QWidget):
         for w in (self.inst, self.smart, self.super_, self.hybrid, self.mmminus):
             v.addWidget(w)
         lay.addWidget(g2)
+        self._hybrid_updating = False
+        self._hybrid_touched = False
+        self._hybrid_auto = False
+        self.hybrid.toggled.connect(self._on_hybrid_toggled)
+        self.super_.toggled.connect(self._auto_hybrid)
+        self.lyrics.textChanged.connect(self._auto_hybrid)
+        self.style.textChanged.connect(self._auto_hybrid)
+        self.abc.textChanged.connect(self._auto_hybrid)
 
         g3 = QGroupBox("Параметры")
         gr = QGridLayout(g3)
@@ -231,6 +239,52 @@ class CreatePanel(QWidget):
         self.create.clicked.connect(self.app.submit)
         lay.addWidget(self.create)
         lay.addStretch(1)
+
+    def _est_song_seconds(self):
+        lyrics = self.lyrics.toPlainText()
+        if not lyrics.strip():
+            return 0.0
+        bpm = parse_bpm(self.style.text(), self.abc.toPlainText())
+        sections, tag, cur = [], None, []
+        for ln in lyrics.splitlines():
+            st = ln.strip()
+            if st.startswith("[") and st.endswith("]") and len(st) > 2:
+                if any(c.strip() for c in cur):
+                    sections.append((tag or "Verse", "\n".join(cur).strip()))
+                tag, cur = st[1:-1], []
+            else:
+                cur.append(ln)
+        if any(c.strip() for c in cur):
+            sections.append((tag or "Verse", "\n".join(cur).strip()))
+        if not sections:
+            sections = [("Verse", lyrics.strip())]
+        try:
+            return float(sum(section_duration(t, x, bpm) for t, x in sections))
+        except Exception:
+            return 0.0
+
+    def _on_hybrid_toggled(self, on):
+        if self._hybrid_updating:
+            return
+        self._hybrid_touched = True
+        self._hybrid_auto = on
+
+    def _auto_hybrid(self, *args):
+        if self._hybrid_touched or not self.super_.isChecked():
+            return
+        want = self._est_song_seconds() > 180.0
+        self._hybrid_updating = True
+        try:
+            if want and not self.hybrid.isChecked():
+                self.hybrid.setChecked(True)
+                self.hybrid.setToolTip("Длинная песня (>3 мин): единый минус ACE-Step "
+                                       "даёт цельную гармонию — Гибрид включён автоматически")
+            elif not want and self.hybrid.isChecked():
+                self.hybrid.setChecked(False)
+                self.hybrid.setToolTip("")
+            self._hybrid_auto = self.hybrid.isChecked()
+        finally:
+            self._hybrid_updating = False
 
     def payload(self):
         return {

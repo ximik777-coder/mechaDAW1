@@ -360,6 +360,14 @@ def _watchdog_line(now=None):
             "age_s": int(now - j.get("started", now)),
         })
     gpu, vram = _nvidia_info()
+    oom = _engine_log_oom("yue") or []
+    warn = []
+    if vram and vram[1] and vram[0] >= 0.95 * vram[1]:
+        warn.append(f"vram ceiling: {int(vram[0])}/{int(vram[1])} MB (>=95%) — движок может упасть по OOM")
+    if oom:
+        warn.append(f"engine oom signs: {len(oom)}")
+    if _ENGINE_RESTARTS["count"] >= 3:
+        warn.append(f"engine restarts: {_ENGINE_RESTARTS['count']}")
     return json.dumps({
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         "jobs": jobs,
@@ -367,7 +375,8 @@ def _watchdog_line(now=None):
         "gpu_pct": gpu,
         "restarts": _ENGINE_RESTARTS["count"],
         "breather": _breather_count(),
-        "oom": (_engine_log_oom("yue") or [])[:3],
+        "oom": oom[:3],
+        "warn": warn,
     }, ensure_ascii=False)
 
 
