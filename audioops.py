@@ -456,22 +456,32 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
     fo = [_snap_beat(_fade_out_pos(pieces[k], sr, ov), sr, bpm, div=2) for k in range(len(pieces) - 1)]
     fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
     fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]
-    total = max(1, sum(fo[k] - fi[k] for k in range(len(pieces) - 1)) + len(pieces[-1]))
-    out = np.zeros((total, nch))
+    fi = [max(0, min(f, len(pieces[k + 1]) - ov)) for k, f in enumerate(fi)]
+    advances = [max(0, fo[k] - fi[k]) for k in range(len(pieces) - 1)]
+    end = sum(advances) + len(pieces[-1])
+    need = 0
+    pos = 0
+    for k, b in enumerate(pieces):
+        need = max(need, pos + len(b))
+        if k < len(pieces) - 1:
+            pos += advances[k]
+    out = np.zeros((max(end, need), nch))
     pos = 0
     for k, b in enumerate(pieces):
         L = len(b)
         w = np.ones((L, 1))
         if k < len(pieces) - 1:
             w[fo[k]:] = 0.0
-            w[fo[k]:fo[k] + ov] = np.cos(np.linspace(0.0, np.pi / 2, ov))[:, None]
+            n_r = max(1, min(ov, L - fo[k]))
+            w[fo[k]:fo[k] + n_r] = np.cos(np.linspace(0.0, np.pi / 2, n_r))[:, None]
         if k > 0:
             w[:fi[k - 1]] = 0.0
-            w[fi[k - 1]:fi[k - 1] + ov] = np.sin(np.linspace(0.0, np.pi / 2, ov))[:, None]
+            n_r = max(1, min(ov, L - fi[k - 1]))
+            w[fi[k - 1]:fi[k - 1] + n_r] = np.sin(np.linspace(0.0, np.pi / 2, n_r))[:, None]
         out[pos:pos + L] += b * w
         if k < len(pieces) - 1:
-            pos += fo[k] - fi[k]
-    return out
+            pos += advances[k]
+    return out[:end]
 
 def _fit_sample_rate(data, sr, target_sr):
     """Band-limited resampler (windowed-sinc, Kaiser 8.6), anti-aliased on
