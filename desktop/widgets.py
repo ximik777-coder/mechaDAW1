@@ -390,6 +390,8 @@ class GpuDashboard(QWidget):
         super().__init__()
         self.app = app
         self.setWindowTitle("GPU Compute Dashboard — Suno Local")
+        self.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint
+                            | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
         self.resize(760, 560)
         lay = QVBoxLayout(self)
         grow = QHBoxLayout()
