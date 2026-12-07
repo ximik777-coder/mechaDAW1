@@ -340,6 +340,77 @@ async def _jobs_persist_loop():
         await asyncio.sleep(4)
         await asyncio.to_thread(_jobs_snapshot)
 
+WATCHDOG_INTERVAL_S = float(os.environ.get("WATCHDOG_INTERVAL_S", "15"))
+WATCHDOG_MAX_BYTES = 256 * 1024
+WATCHDOG_KEEP_LINES = 200
+
+
+def _watchdog_path():
+    return os.path.join(_logs_dir(), "watchdog.log")
+
+
+def _watchdog_line(now=None):
+    """One compact JSON status line for the field logger (полевой логгер)."""
+    now = time.time() if now is None else now
+    jobs = []
+    for jid, j in list(ACTIVE_JOBS.items()):
+        jobs.append({
+            "id": jid,
+            "stage": (j.get("stage") or "")[:120],
+            "age_s": int(now - j.get("started", now)),
+        })
+    gpu, vram = _nvidia_info()
+    return json.dumps({
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "jobs": jobs,
+        "vram": {"used_mb": int(vram[0]), "total_mb": int(vram[1])} if vram else None,
+        "gpu_pct": gpu,
+        "restarts": _ENGINE_RESTARTS["count"],
+        "breather": _breather_count(),
+        "oom": (_engine_log_oom("yue") or [])[:3],
+    }, ensure_ascii=False)
+
+
+def _watchdog_rotate(path):
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > WATCHDOG_MAX_BYTES:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-WATCHDOG_KEEP_LINES:]
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(tail)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _watchdog_write(path, lines):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _watchdog_rotate(path)
+        with open(path, "a", encoding="utf-8") as f:
+            for ln in lines:
+                f.write(ln.rstrip("\n") + "\n")
+    except Exception:
+        pass
+
+
+def _watchdog_failed(local_id, err):
+    _watchdog_write(_watchdog_path(), [
+        f"[Watchdog] {time.strftime('%H:%M:%S')} JOB FAILED id={local_id} err={err}"
+    ])
+
+
+async def _watchdog_loop(path=None):
+    path = path or _watchdog_path()
+    while True:
+        await asyncio.sleep(WATCHDOG_INTERVAL_S)
+        try:
+            line = _watchdog_line()
+            await asyncio.to_thread(_watchdog_write, path, [line])
+        except Exception:
+            pass
+
 class _Tee:
     def write(self, s):
         try:
@@ -1576,6 +1647,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
         if local_id in ACTIVE_JOBS:
             ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
             ACTIVE_JOBS[local_id]["failed_at"] = time.time()
+            _watchdog_failed(local_id, e)
             await asyncio.sleep(10)
     finally:
         _dump_job_log(job, local_id)
@@ -1707,6 +1779,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed, lyrics_override="
         if local_id in ACTIVE_JOBS:
             ACTIVE_JOBS[local_id]["stage"] = f"Ошибка: {e}"
             ACTIVE_JOBS[local_id]["failed_at"] = time.time()
+            _watchdog_failed(local_id, e)
             await asyncio.sleep(10)
     finally:
         _dump_job_log(job, local_id)
@@ -1800,6 +1873,7 @@ async def _run_job(local_id, title, payload):
     except Exception as e:
         traceback.print_exc()
         print(f"[Error] {e}")
+        _watchdog_failed(local_id, e)
     finally:
         _dump_job_log(job, local_id)
         if _CURRENT_JOB and _CURRENT_JOB[-1] == local_id:
@@ -2296,6 +2370,7 @@ async def api_sysload():
 async def _startup_jobs():
     await asyncio.to_thread(_jobs_restore)
     asyncio.create_task(_jobs_persist_loop())
+    asyncio.create_task(_watchdog_loop())
 
 def open_browser():
     if os.environ.get("STUDIO_NO_BROWSER"):

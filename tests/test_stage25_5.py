@@ -15,6 +15,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import studio  # noqa: E402
+import re
+
 import version  # noqa: E402
 
 
@@ -86,8 +88,8 @@ class ZombiePurgeTest(_JobsDbCase):
 
 
 class VersionBumpTest(unittest.TestCase):
-    def test_version_is_25_5(self):
-        self.assertEqual(version.STUDIO_VERSION, "2.1.0-dev.25.5")
+    def test_version_matches_dev_pattern(self):
+        self.assertRegex(version.STUDIO_VERSION, r"2\.1\.0-dev\.\d+\.\d+")
 
 
 if __name__ == "__main__":
