@@ -1,6 +1,6 @@
 <img align="right" width="96" alt="Suno Local Studio" src="assets/icon.png">
 
-# 🎸 Suno Local Studio v2.0
+# 🎸 Suno Local Studio v2.1-dev (Этап 27)
 
 **Локальная студия ИИ-музыки без облаков и подписок.** Два движка на твоей CUDA-карте,
 DAW-оболочка на PySide6, супер-режим «Франкенштейн» для песен любой длины.
@@ -18,6 +18,8 @@ DAW-оболочка на PySide6, супер-режим «Франкенште�
 
 Развитие версии 1.x — архив: [ximik777-coder/suno_local](https://github.com/ximik777-coder/suno_local).
 Полная история изменений — [CHANGELOG.md](CHANGELOG.md). Идеи развития — [docs/ROADMAP.md](docs/ROADMAP.md).
+
+📄 **Полное описание проекта** (14 страниц, PDF: концепт, стек, движки и модели, режимы, аудио-пайплайн, надёжность, roadmap) — [docs/suno-local-studio-project.pdf](docs/suno-local-studio-project.pdf).
 
 ---
 
@@ -154,12 +156,12 @@ YuE2 поёт поверх (cover-режим ABC). Транскрибёр `Sheet
 | `desktop/widgets_kenny.py` | Кит Warm Kenny Pro: SectionTimeline (бейджи/зум/меню), GradientMixer, ArcGauge |
 | `desktop/theme.py` | Тема Warm Kenny Pro: палитра (графит/янтарь/изумруд/коралл/фиолет) + QSS |
 | `desktop/bridge.py` | HTTP-клиент десктопа к бэкенду |
-| `tests/` | 183 unit-теста (planner, DAW API, аудио-фиксы, вердикт, профили, breather, unfold) |
+| `tests/` | 285 unit-тестов (planner, DAW API, аудио-фиксы, вердикт, профили, breather, unfold, mock-E2E без GPU, «Звук и ум» Этапа 27) |
 | `start_suno.bat` | Точка входа: движок + студия одной командой |
 | `build_exe.py` | Сборка `SunoLocal.exe` через PyInstaller: иконка `assets/icon.ico`, onefile |
 | `assets/icon.png` / `icon.ico` | Иконка студии (окно, панель задач, exe, GitHub) |
 
-Порты: **8087** YuE2 • **8089** ACE-Step • **8088** студия.
+Порты: **8087** YuE2 • **8089** ACE-Step • **8088** студия • **8090** MiniMax.
 
 ## ⚙️ Переменные окружения
 
