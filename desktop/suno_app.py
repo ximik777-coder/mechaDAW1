@@ -23,8 +23,7 @@ from widgets import (GpuDashboard, MixerPanel, SpectrumView,
 from widgets_kenny import SectionTimelineWidget  # noqa: E402
 from planner import parse_bpm  # noqa: E402
 from PySide6.QtCore import Qt, QSettings, QTimer, QUrl  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QKeySequence  # noqa: E402
-from PySide6.QtWidgets import QShortcut  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
