@@ -5,6 +5,7 @@ No FastAPI, no engine HTTP - functions take arrays/bytes and return arrays/bytes
 """
 
 import io
+import os
 import re
 
 import numpy as np
@@ -430,7 +431,120 @@ def _trim_silence_gaps(data, sr, win_s=0.1, max_gap=3.0, rel=0.03, bpm=120.0):
     return glued
 
 
-def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
+def _stft_mag(x, n_fft: int = 2048, hop: int = 512):
+    """Pure-numpy STFT (Hann window), returns complex rfft frames."""
+    x = np.asarray(x, dtype=np.float64).ravel()
+    if len(x) < n_fft:
+        x = np.pad(x, (0, n_fft - len(x)))
+    else:
+        cover = ((len(x) - n_fft) // hop + 1) * hop + n_fft
+        if cover > len(x):
+            x = np.pad(x, (0, cover - len(x)))
+    win = np.hanning(n_fft)
+    frames = 1 + (len(x) - n_fft) // hop
+    Z = np.empty((n_fft // 2 + 1, frames), dtype=np.complex128)
+    for i in range(frames):
+        Z[:, i] = np.fft.rfft(x[i * hop:i * hop + n_fft] * win)
+    return Z
+
+
+def _stft_apply(Z, length: int, n_fft: int = 2048, hop: int = 512):
+    """Inverse STFT via weighted overlap-add (gain-masked spectrogram -> samples)."""
+    win = np.hanning(n_fft)
+    out = np.zeros((Z.shape[1] - 1) * hop + n_fft)
+    wsum = np.zeros_like(out)
+    for i in range(Z.shape[1]):
+        seg = np.fft.irfft(Z[:, i], n_fft) * win
+        out[i * hop:i * hop + n_fft] += seg
+        wsum[i * hop:i * hop + n_fft] += win ** 2
+    m = wsum > 1e-12
+    out[m] /= wsum[m]
+    return out[:length] if length else out
+
+
+def _smooth_curve(curve, k: int = 9):
+    k = max(1, int(k) | 1)
+    kern = np.ones(k) / k
+    pad = k // 2
+    return np.convolve(np.pad(curve, pad, mode="edge"), kern, mode="valid")
+
+
+def _seamless_condition(a, b, sr, match_window_ms: int = 1500):
+    """Condition b's head against a's tail for a seamless seam.
+
+    Step 1: RMS matching (gain ratio clipped to 0.7..1.4, ramping to unity
+    over <=4 s).  Step 2: Matching EQ via STFT (spectral ratio clipped to
+    0.65..1.5, smoothed, fading to unity over <=2 s).  Step 3: micro
+    phase-align (cross-correlation, trim <=15 ms).  Returns conditioned b.
+    Raises nothing by itself; callers wrap in try/except for fallback.
+    """
+    match_samples = min(int(sr * match_window_ms / 1000), len(a), len(b))
+    if match_samples < 1024:
+        return b
+    tail_a = a[-match_samples:]
+    rms_a = float(np.sqrt(np.mean(tail_a.astype(np.float64) ** 2)) + 1e-8)
+    rms_b = float(np.sqrt(np.mean(b[:match_samples].astype(np.float64) ** 2)) + 1e-8)
+    gain_ratio = float(np.clip(rms_a / rms_b, 0.7, 1.4))
+    gain_curve = np.linspace(gain_ratio, 1.0, min(len(b), sr * 4))[:, None]
+    b = b.copy()
+    b[:len(gain_curve)] *= gain_curve
+    n_fft = 2048
+    apply_len = min(len(b), sr * 2)
+    for ch in range(a.shape[1]):
+        Z_a = _stft_mag(tail_a[:, ch], n_fft)
+        Z_b = _stft_mag(b[:match_samples, ch], n_fft)
+        env_a = np.mean(np.abs(Z_a), axis=1) + 1e-6
+        env_b = np.mean(np.abs(Z_b), axis=1) + 1e-6
+        eq = np.clip(env_a / env_b, 0.65, 1.5)
+        eq = _smooth_curve(eq, 9)
+        Z_t = _stft_mag(b[:apply_len, ch], n_fft)
+        blend = np.linspace(1.0, 0.0, Z_t.shape[1])[None, :]
+        Z_t = Z_t * (eq[:, None] * blend + (1.0 - blend))
+        b[:apply_len, ch] = _stft_apply(Z_t, apply_len, n_fft)
+    fade_hint = max(16, int(sr * 0.04))
+    search_win = min(fade_hint, int(sr * 0.015), len(a) // 2, len(b) // 2)
+    if search_win >= 8 and len(b) > fade_hint + search_win:
+        ref = np.mean(a[-fade_hint:-fade_hint + search_win], axis=1)
+        cand = np.mean(b[:fade_hint + search_win], axis=1)
+        corr = np.correlate(cand, ref, mode="valid")
+        band = min(search_win + 1, len(corr))
+        best = int(np.argmax(corr[:band]))
+        if 0 < best < len(b):
+            b = b[best:]
+    return b
+
+
+def seamless_stitch_chunks(chunk_a, chunk_b, sr: int = 44100, fade_ms: int = 80,
+                           match_window_ms: int = 1500):
+    """Seamless stitch of two chunks (RMS match + Matching EQ + phase align
+    + equal-power crossfade).  Pure numpy; falls back to plain concatenation
+    when chunks are too small for the fade."""
+    if len(chunk_a) == 0:
+        return chunk_b
+    if len(chunk_b) == 0:
+        return chunk_a
+    is_mono = chunk_a.ndim == 1
+    a = chunk_a[:, None] if is_mono else chunk_a.astype(np.float64).copy()
+    b = chunk_b[:, None] if is_mono else chunk_b.astype(np.float64).copy()
+    fade = min(int(sr * fade_ms / 1000), len(a) // 2, len(b) // 2)
+    if fade < 16:
+        out = np.vstack([a, b])
+        return out[:, 0] if is_mono else out
+    try:
+        b = _seamless_condition(a, b, sr, match_window_ms)
+    except Exception:
+        pass
+    fade = min(fade, len(a), len(b))
+    if fade < 16:
+        out = np.vstack([a, b])
+        return out[:, 0] if is_mono else out
+    t = np.linspace(0.0, np.pi / 2, fade)[:, None]
+    cross = a[-fade:] * np.cos(t) + b[:fade] * np.sin(t)
+    result = np.vstack([a[:-fade], cross, b[fade:]])
+    return result[:, 0] if is_mono else result
+
+
+def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0, seamless: bool = True):
     nch = max(b.shape[1] for b in buffers)
     base = max(1, int(xf * sr))
     min_b = min(len(b) for b in buffers)
@@ -453,6 +567,13 @@ def glue_chunks(buffers, sr, xf: float = 0.4, bpm: float = 120.0):
         if b.shape[1] < nch:
             b = np.concatenate([b, np.repeat(b[:, -1:], nch - b.shape[1], axis=1)], axis=1)
         pieces.append(b.astype(np.float64))
+    if seamless and os.environ.get("AUDIOOPS_SEAMLESS", "1") != "0":
+        for k in range(len(pieces) - 1):
+            try:
+                pieces[k + 1] = _seamless_condition(pieces[k], pieces[k + 1], sr)
+            except Exception as e:
+                print(f"[Glue] seamless seam {k + 1} skipped: {e}")
+                break
     fo = [_snap_beat(_fade_out_pos(pieces[k], sr, ov), sr, bpm, div=2) for k in range(len(pieces) - 1)]
     fo = [max(1, min(f, len(pieces[k]) - ov)) for k, f in enumerate(fo)]
     fi = [min(_fade_in_pos(pieces[k + 1], sr, ov), fo[k] - 1) for k in range(len(pieces) - 1)]

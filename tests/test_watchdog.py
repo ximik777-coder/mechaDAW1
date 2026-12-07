@@ -30,7 +30,7 @@ class WatchdogLineTest(unittest.TestCase):
     def test_line_is_parseable_json_with_core_keys(self):
         line = studio._watchdog_line(now=1700000000.0)
         d = json.loads(line)
-        for key in ("ts", "jobs", "vram", "gpu_pct", "restarts", "breather", "oom"):
+        for key in ("ts", "jobs", "vram", "gpu_pct", "restarts", "breather", "oom", "warn"):
             self.assertIn(key, d)
         self.assertEqual(d["restarts"], 3)
         self.assertEqual(d["breather"], 2)
@@ -50,6 +50,21 @@ class WatchdogLineTest(unittest.TestCase):
     def test_line_empty_when_no_jobs(self):
         d = json.loads(studio._watchdog_line())
         self.assertEqual(d["jobs"], [])
+
+    def test_vram_ceiling_sets_warn(self):
+        studio.ACTIVE_JOBS["x"] = {"stage": "Chunk 1", "started": time.time()}
+        studio._ENGINE_RESTARTS["count"] = 0
+        with mock.patch.object(studio, "_nvidia_info", return_value=(None, (8100.0, 8192.0))), \
+             mock.patch.object(studio, "_engine_log_oom", return_value=[]):
+            d = json.loads(studio._watchdog_line())
+        self.assertEqual(d["warn"], ["vram ceiling: 8100/8192 MB (>=95%) — движок может упасть по OOM"])
+
+    def test_no_warn_when_vram_healthy(self):
+        studio._ENGINE_RESTARTS["count"] = 0
+        with mock.patch.object(studio, "_nvidia_info", return_value=(None, (3000.0, 8192.0))), \
+             mock.patch.object(studio, "_engine_log_oom", return_value=[]):
+            d = json.loads(studio._watchdog_line())
+        self.assertEqual(d["warn"], [])
 
     def test_failed_marker_is_appended_and_parseable(self):
         with tempfile.TemporaryDirectory() as tmp:
