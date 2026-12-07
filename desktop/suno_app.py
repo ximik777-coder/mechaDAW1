@@ -838,6 +838,8 @@ class MainWindow(QMainWindow):
     def _window(self, key, title, widget, size):
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
+        dlg.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint
+                           | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
         dlg.resize(*size)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(8, 8, 8, 8)
