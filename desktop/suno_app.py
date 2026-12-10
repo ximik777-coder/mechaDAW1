@@ -616,11 +616,16 @@ class EffectsPanel(QWidget):
         lay.addWidget(hint)
 
     def load_spectrum(self, track_id):
-        try:
-            d = self.app.client.spectrum(track_id)
-            self.spec.set_bands(d.get("bands") or [])
-        except Exception:
-            self.spec.set_bands([])
+        # Background load: a synchronous spectrum() request used to freeze
+        # the UI thread on every track selection (backend can be busy
+        # polling engine health for several seconds).
+        def _done(d):
+            if self.app.selected_id == track_id:
+                self.spec.set_bands((d or {}).get("bands") or [])
+
+        self.spec.set_bands([])
+        self.app.run_bg(lambda: self.app.client.spectrum(track_id),
+                        on_done=_done, on_error=lambda _e: None)
 
     def _eq_changed(self):
         lo, mi, hi = self.eq_values()
@@ -1042,6 +1047,11 @@ class MainWindow(QMainWindow):
         if e:
             self._breather_info = (int(e.get("chunks_since_restart") or 0),
                                    int(e.get("breather_every") or 0))
+            try:
+                if e.get("max_seq"):
+                    self._maxseq_cache = int(e.get("max_seq"))
+            except (TypeError, ValueError):
+                pass
         parts = []
         parts.append(f"CPU {d['cpu']}%" if d.get("cpu") is not None else "CPU n/a")
         if d.get("ram"):
@@ -1058,12 +1068,13 @@ class MainWindow(QMainWindow):
         if not p["lyrics"] and not p["instrumental"] and not p["abc"]:
             QMessageBox.information(self, "Create", "Введи текст песни (или поставь Instrumental)")
             return
-        try:
-            self.client.generate(p)
-        except StudioError as e:
-            QMessageBox.warning(self, "Create", str(e))
-            return
         self.create_panel.title.setText("")
+        # Background submit: a synchronous generate() call used to freeze the
+        # UI thread while the backend planned the job.
+        self.run_bg(lambda: self.client.generate(p),
+                    on_done=lambda _r: None,
+                    on_error=lambda e: QMessageBox.warning(self, "Create", str(e)),
+                    busy="Отправляю задачу в студию...")
         self.kick_refresh()
 
     def cancel_job(self, it):
@@ -1097,10 +1108,9 @@ class MainWindow(QMainWindow):
                     busy=f"max-seq -> {v}: перезапуск движка... (1-3 мин, окно живое)", btn=self.seq_btn)
 
     def _current_max_seq(self):
-        try:
-            return int(self.client.engines().get("max_seq") or 12288)
-        except Exception:
-            return 12288
+        # Cached from the poller snapshot: a synchronous engines() call here
+        # used to freeze the max-seq dialog for seconds (4 health probes x 2 s).
+        return int(getattr(self, "_maxseq_cache", 0) or 12288)
 
     def restart_engine(self):
         if self.jobs:
@@ -1189,37 +1199,64 @@ class MainWindow(QMainWindow):
                 pass
         self.timeline_w.set_data(None)
         self.mixer.load([])
-        try:
-            tl = self.client.timeline(tid)
+        self.play_url(t.get("url", ""))
+
+        # Timeline loads in the background: a synchronous timeline() call on
+        # the UI thread used to freeze the whole window for up to 6 s per
+        # click while the backend was busy (engine health polls etc).
+        def _timeline_done(tl):
+            if self.selected_id != tid:
+                return  # stale response: user already picked another track
             self.tl_bpm = float(tl.get("bpm") or 120)
             self.timeline_w.set_data(tl)
             self.mixer.load(tl.get("chunks") or [])
-        except Exception:
-            self.tl_bpm = float(parse_bpm(t.get("style", "")) or 120)
-        self.play_url(t.get("url", ""))
+
+        def _timeline_err(_e):
+            if self.selected_id == tid:
+                self.tl_bpm = float(parse_bpm(t.get("style", "")) or 120)
+
+        self.run_bg(lambda: self.client.timeline(tid),
+                    on_done=_timeline_done, on_error=_timeline_err)
+        self.eff.load_spectrum(tid)
 
     def _track(self):
         return next((x for x in self.tracks if x["id"] == self.selected_id), None)
 
     def like_sel(self):
         if self._track():
-            try:
-                self.client.like(self.selected_id)
-            except Exception:
-                pass
+            self.run_bg(lambda: self.client.like(self.selected_id),
+                        on_error=lambda _e: None)
             self.kick_refresh()
 
     def delete_sel(self):
         t = self._track()
         if not t:
+            self.msg("Удалить", "Сначала выбери трек в библиотеке.")
             return
         if QMessageBox.question(self, "Удалить", f"Удалить «{t['title']}»? Файл стирается с диска.") != QMessageBox.Yes:
             return
-        try:
-            self.client.delete(self.selected_id)
-        except Exception:
-            pass
+        if self.player:  # release the wav file lock on Windows before removal
+            try:
+                self.player.stop()
+                self.player.setSource(QUrl())
+            except Exception:
+                pass
+        tid = self.selected_id
+        fname = t.get("filename", "")
         self.selected_id = None
+
+        def _done(r):
+            if not r.get("found"):
+                self.msg("Удалить", "Трека уже нет в библиотеке — список обновлён.")
+            elif r.get("file_error"):
+                QMessageBox.warning(self, "Удалить",
+                                    "Запись убрана из библиотеки, но файл не стёрся "
+                                    "(занят другим приложением):\n" + str(r.get("file_error"))
+                                    + "\nМожно удалить вручную: output/" + fname)
+
+        self.run_bg(lambda: self.client.delete(tid), on_done=_done,
+                    on_error=lambda e: QMessageBox.warning(self, "Удалить", f"Не удалось удалить трек: {e}"),
+                    busy="Удаляю трек...")
         self.kick_refresh()
 
     def download_sel(self):
@@ -1242,56 +1279,57 @@ class MainWindow(QMainWindow):
         RepairDialog(self, t).exec()
 
     def _load_profiles(self):
-        try:
-            d = self.client.profiles_get()
-        except Exception:
-            return
-        self.profile_box.blockSignals(True)
-        self.profile_box.clear()
-        for p in d.get("profiles", []):
-            self.profile_box.addItem(f"{p['name']} — {p.get('title', '')}", p["name"])
-        cur = d.get("current", "")
-        idx = self.profile_box.findData(cur)
-        if idx >= 0:
-            self.profile_box.setCurrentIndex(idx)
-        self.profile_box.blockSignals(False)
+        def _done(d):
+            self.profile_box.blockSignals(True)
+            self.profile_box.clear()
+            for p in d.get("profiles", []):
+                self.profile_box.addItem(f"{p['name']} — {p.get('title', '')}", p["name"])
+            cur = d.get("current", "")
+            idx = self.profile_box.findData(cur)
+            if idx >= 0:
+                self.profile_box.setCurrentIndex(idx)
+            self.profile_box.blockSignals(False)
+
+        self.run_bg(lambda: self.client.profiles_get(), on_done=_done,
+                    on_error=lambda _e: None)
 
     def _on_profile_changed(self, idx):
         name = self.profile_box.itemData(idx)
         if not name:
             return
-        try:
-            d = self.client.profiles_set(name)
-        except Exception as e:
-            QMessageBox.warning(self, "Профиль", str(e))
-            return
-        if d.get("ok"):
-            self.msg("Профиль", f"Активен: {name} (кап кусков и резерв VRAM обновлены)")
-        else:
-            QMessageBox.warning(self, "Профиль", d.get("error", "ошибка"))
+
+        def _done(d):
+            if d.get("ok"):
+                self.msg("Профиль", f"Активен: {name} (кап кусков и резерв VRAM обновлены)")
+            else:
+                QMessageBox.warning(self, "Профиль", d.get("error", "ошибка"))
+
+        self.run_bg(lambda: self.client.profiles_set(name), on_done=_done,
+                    on_error=lambda e: QMessageBox.warning(self, "Профиль", str(e)),
+                    busy=f"Профиль -> {name}...")
 
     def open_project(self):
         t = self._track()
         if not t:
             self.msg("Папка проекта", "Сначала выбери трек в библиотеке.")
             return
-        try:
-            d = self.client.project_build(t["id"])
-        except Exception as e:
-            QMessageBox.warning(self, "Папка проекта", str(e))
-            return
-        path = d.get("path", "")
-        if path and os.path.isdir(path):
-            try:
-                if os.name == "nt":
-                    os.startfile(path)  # noqa: S606
-                else:
-                    subprocess.Popen(["xdg-open", path])
-            except Exception:
-                pass
-            self.msg("Папка проекта", f"Проект собран: {len(d.get('files') or [])} файлов\n{path}")
-        else:
-            QMessageBox.warning(self, "Папка проекта", "Папка проекта не создана")
+        def _build_done(d):
+            path = d.get("path", "")
+            if path and os.path.isdir(path):
+                try:
+                    if os.name == "nt":
+                        os.startfile(path)  # noqa: S606
+                    else:
+                        subprocess.Popen(["xdg-open", path])
+                except Exception:
+                    pass
+                self.msg("Папка проекта", f"Проект собран: {len(d.get('files') or [])} файлов\n{path}")
+            else:
+                QMessageBox.warning(self, "Папка проекта", "Папка проекта не создана")
+
+        self.run_bg(lambda: self.client.project_build(t["id"]), on_done=_build_done,
+                    on_error=lambda e: QMessageBox.warning(self, "Папка проекта", str(e)),
+                    busy="Собираю папку проекта...")
 
     def open_envcheck(self):
         try:
