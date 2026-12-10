@@ -130,6 +130,59 @@ class StudioClient:
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
 
+    def profiles_set(self, name):
+        return self._req("POST", "/api/profiles", {"name": name})
+
+    def repaint(self, track_id, chunk, seed="", lyrics="", abc=""):
+        return self._req("POST", "/api/repaint",
+                         {"track_id": track_id, "chunk": chunk, "seed": seed,
+                          "lyrics": lyrics, "abc": abc})
+
+    def engine_maxseq(self, value):
+        """Hot-switch the yue --max-seq context window (engine restarts)."""
+        old = self.timeout
+        self.timeout = 330
+        try:
+            return self._req("POST", "/api/engine/maxseq", {"value": int(value)})
+        finally:
+            self.timeout = old
+
+    def cancel(self, job_id):
+        return self._req("POST", f"/api/cancel/{job_id}")
+
+    def engine_restart(self):
+        """Restart yue-server via the backend. Model reload takes minutes."""
+        old = self.timeout
+        self.timeout = 330
+        try:
+            return self._req("POST", "/api/engine/restart")
+        finally:
+            self.timeout = old
+
+    def like(self, track_id):
+        return self._req("POST", f"/api/tracks/{track_id}/like")
+
+    def delete(self, track_id):
+        return self._req("DELETE", f"/api/tracks/{track_id}")
+
+    def clear(self):
+        return self._req("DELETE", "/api/tracks")
+
+    def ai_lyrics(self, topic, style):
+        return self._req("POST", "/api/ai_lyrics", {"topic": topic, "style": style})
+
+    # --- files ---
+    def download(self, url, dest):
+        """Download /output/... file to dest path. Returns dest."""
+        if url.startswith("/"):
+            url = self.base + url
+        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+        return dest
 
 def job_progress(stage):
     """Progress percent (0-100) parsed from a job stage string, or None.
@@ -149,6 +202,8 @@ def job_progress(stage):
     if "Гибрид" in str(stage):
         return 5
     return None
+
+
 
 
 class StudioPoller:
@@ -209,56 +264,4 @@ class StudioPoller:
             with self._lock:
                 self._data = d
 
-    def profiles_set(self, name):
-        return self._req("POST", "/api/profiles", {"name": name})
 
-    def repaint(self, track_id, chunk, seed="", lyrics="", abc=""):
-        return self._req("POST", "/api/repaint",
-                         {"track_id": track_id, "chunk": chunk, "seed": seed,
-                          "lyrics": lyrics, "abc": abc})
-
-    def engine_maxseq(self, value):
-        """Hot-switch the yue --max-seq context window (engine restarts)."""
-        old = self.timeout
-        self.timeout = 330
-        try:
-            return self._req("POST", "/api/engine/maxseq", {"value": int(value)})
-        finally:
-            self.timeout = old
-
-    def cancel(self, job_id):
-        return self._req("POST", f"/api/cancel/{job_id}")
-
-    def engine_restart(self):
-        """Restart yue-server via the backend. Model reload takes minutes."""
-        old = self.timeout
-        self.timeout = 330
-        try:
-            return self._req("POST", "/api/engine/restart")
-        finally:
-            self.timeout = old
-
-    def like(self, track_id):
-        return self._req("POST", f"/api/tracks/{track_id}/like")
-
-    def delete(self, track_id):
-        return self._req("DELETE", f"/api/tracks/{track_id}")
-
-    def clear(self):
-        return self._req("DELETE", "/api/tracks")
-
-    def ai_lyrics(self, topic, style):
-        return self._req("POST", "/api/ai_lyrics", {"topic": topic, "style": style})
-
-    # --- files ---
-    def download(self, url, dest):
-        """Download /output/... file to dest path. Returns dest."""
-        if url.startswith("/"):
-            url = self.base + url
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
-            while True:
-                chunk = r.read(1 << 16)
-                if not chunk:
-                    break
-                f.write(chunk)
-        return dest

@@ -1215,8 +1215,12 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
             time.perf_counter() - t0, _PROFILE["name"])
 
 def _minus_provider(body):
-    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'."""
-    if body.get("ace_minus") and str(body.get("minus_engine") or "").strip().lower() == "minimax":
+    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'.
+
+    Гибрид-2 (minus from MiniMax) must not require the ACE-Step Гибрид flag:
+    the UI sends minus_engine='minimax' on its own.
+    """
+    if str(body.get("minus_engine") or "").strip().lower() == "minimax":
         return "minimax"
     return "ace"
 

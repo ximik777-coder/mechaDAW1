@@ -61,7 +61,6 @@ QSS = f"""
 QMainWindow, QDialog, QWidget {{
     background:{BG}; color:{TEXT}; font-size:12px;
 }}
-QSplitter::handle {{ background:{LINE}; width:2px; }}
 QGroupBox {{
     border:1px solid {LINE}; border-radius:8px; margin-top:14px;
     padding:10px 8px 8px; background:{PANEL};
@@ -97,11 +96,6 @@ QTabBar::tab:selected {{ background:{BG_ALT}; color:{TEXT}; border-bottom:2px so
 QTabBar::tab:hover {{ color:{TEXT}; }}
 QSplitter::handle {{ background:{LINE}; width:2px; }}
 QSplitter::handle:hover {{ background:{ACCENT}; }}
-QProgressBar {{
-    background:{FIELD}; border:1px solid {LINE}; border-radius:6px;
-    text-align:center; color:{TEXT};
-}}
-QProgressBar::chunk {{ background:{ACCENT}; border-radius:5px; }}
 QHeaderView::section {{
     background:{PANEL}; color:{MUTED}; border:0; border-bottom:1px solid {LINE};
     padding:7px; font-weight:600;
