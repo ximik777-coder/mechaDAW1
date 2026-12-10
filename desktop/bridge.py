@@ -239,28 +239,46 @@ class StudioPoller:
         self._stop.set()
         self._kick.set()
 
+    def _tick(self, eng_tick, last_eng, eng_fails):
+        """One poller tick. Returns (snapshot, new_last_eng, new_eng_fails).
+
+        Engines are polled every 6th tick (~15 s). Between polls and during
+        transient HTTP failures the last known engine state is carried over
+        instead of None, so the status bar stops flickering 'движок упал/не
+        запущен' every 2.5 s. Two consecutive failed engine polls (~30 s)
+        mean the endpoint is really unreachable -> state drops to None.
+        """
+        d = {"ts": time.time()}
+        try:
+            d["tracks"], d["jobs"] = self.client.tracks()
+        except Exception:
+            d["tracks"], d["jobs"] = None, None
+        try:
+            d["sys"] = self.client.sysload()
+        except Exception:
+            d["sys"] = None
+        eng_tick += 1
+        if eng_tick % 6 == 1:
+            try:
+                last_eng = self.client.engines()
+                eng_fails = 0
+            except Exception:
+                eng_fails += 1
+                if eng_fails >= 2:
+                    last_eng = None
+        d["engines"] = last_eng
+        return d, last_eng, eng_fails
+
     def _loop(self):
         eng_tick = 0
+        last_eng = None
+        eng_fails = 0
         while not self._stop.is_set():
             self._kick.wait(self.interval)
             self._kick.clear()
             if self._stop.is_set():
                 break
-            d = {"ts": time.time()}
-            try:
-                d["tracks"], d["jobs"] = self.client.tracks()
-            except Exception:
-                d["tracks"], d["jobs"] = None, None
-            try:
-                d["sys"] = self.client.sysload()
-            except Exception:
-                d["sys"] = None
-            eng_tick += 1
-            if eng_tick % 6 == 1:
-                try:
-                    d["engines"] = self.client.engines()
-                except Exception:
-                    d["engines"] = None
+            d, last_eng, eng_fails = self._tick(eng_tick, last_eng, eng_fails)
             with self._lock:
                 self._data = d
 
