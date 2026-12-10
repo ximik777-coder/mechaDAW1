@@ -13,9 +13,26 @@ import json
 import time
 
 import aiohttp
+import numpy as np
 import soundfile as sf
 
 from audioops import _sniff_audio
+
+
+def _blob_diag(ctype, payload):
+    """Describe a skipped non-audio part. Float32 stats separate raw PCM
+    (values inside +-1) from latent/metadata blobs - no disassembly needed."""
+    diag = ""
+    if len(payload) >= 4 and len(payload) % 4 == 0:
+        try:
+            f = np.frombuffer(payload, dtype="<f4")
+            f = f[np.isfinite(f)]
+            if len(f):
+                diag = (f", float32: first={[round(float(x), 4) for x in f[:4]]}, "
+                        f"min={f.min():.3f}, max={f.max():.3f}")
+        except Exception:
+            pass
+    return f"ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}{diag}"
 
 
 def parse_multipart(raw_bytes, content_type):
@@ -36,13 +53,13 @@ def parse_multipart(raw_bytes, content_type):
                 meta = {}
         elif payload and (ctype.startswith("audio/") or ctype == "application/octet-stream" or payload[:4] == b"RIFF"):
             if not _sniff_audio(payload):
-                skipped.append(f"ctype={ctype}, {len(payload)} bytes, head={payload[:12]!r}")
+                skipped.append(_blob_diag(ctype, payload))
                 continue
             ext = "wav" if ("wav" in ctype or payload[:4] == b"RIFF") else "mp3"
             results.append({"meta": meta, "audio": payload, "ext": ext})
             meta = {}
-    if skipped:
-        print(f"[Parse] skipped {len(skipped)} non-audio part(s) (engine metadata blobs, benign)")
+    for s in skipped:
+        print(f"[Parse warn] skipped non-audio part: {s}")
     return results
 
 
@@ -56,7 +73,8 @@ def _poll_check(deadline, what, timeout_s):
 
 
 async def _poll_job(session, base, jid, what, timeout_s, interval=0.5):
-    """Poll /job?id= until done; returns True when the job failed/cancelled."""
+    """Poll /job?id= until done; returns None when done, or the engine's
+    failure status dict (so callers can log the server-side error body)."""
     deadline = _poll_deadline(timeout_s)
     while True:
         _poll_check(deadline, what, timeout_s)
@@ -64,9 +82,9 @@ async def _poll_job(session, base, jid, what, timeout_s, interval=0.5):
         async with session.get(f"{base}/job?id={jid}") as st_resp:
             st = await st_resp.json()
             if st.get("status") == "done":
-                return False
+                return None
             if st.get("status") in ("failed", "cancelled"):
-                return True
+                return st
 
 
 async def _job_result_audio(session, base, jid):
@@ -90,12 +108,20 @@ async def yue_synth(session, base, payload, timeout_s, log_oom=None, on_oom=None
         if resp.status != 200:
             raise RuntimeError(f"synth failed: {resp.status}")
         yue_id = (await resp.json())["id"]
-    if await _poll_job(session, base, yue_id, "synth", timeout_s):
+    fail = await _poll_job(session, base, yue_id, "synth", timeout_s)
+    if fail:
         oom = log_oom() if callable(log_oom) else None
         if oom and callable(on_oom):
             await on_oom()
             raise RuntimeError("engine job failed (CUDA OOM \u2014 \u0434\u0432\u0438\u0436\u043e\u043a \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0449\u0435\u043d, \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439 \u043f\u0440\u043e\u0444\u0438\u043b\u044c Low VRAM)")
-        raise RuntimeError("engine job failed")
+        try:
+            detail = json.dumps({k: v for k, v in fail.items() if k != "status"}, ensure_ascii=False)[:500]
+        except Exception:
+            detail = ""
+        raise RuntimeError(f"engine job failed{': ' + detail if detail else ''} "
+                           f"[payload: steps={payload.get('steps')}, "
+                           f"source_tokens={bool(payload.get('source_tokens'))}, "
+                           f"n_codes={len(str(payload.get('source_tokens') or '').split(','))}]")
     return await _job_result_audio(session, base, yue_id)
 
 

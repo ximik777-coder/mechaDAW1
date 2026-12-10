@@ -216,22 +216,21 @@ class CreatePanel(QWidget):
         self.style.textChanged.connect(self._auto_hybrid)
         self.abc.textChanged.connect(self._auto_hybrid)
 
-        g3 = QGroupBox("Параметры")
+        g3 = QGroupBox("Золотая нить (Эталон студии)")
         gr = QGridLayout(g3)
-        self.batch = QComboBox()
-        self.batch.addItems(["1 трек", "2 трека"])
-        self.steps = QComboBox()
-        self.steps.addItems(["32 (Стандарт)", "48 (Студия)", "64 (Ультра)"])
-        self.steps.setCurrentIndex(1)
+
+        self.golden_badge = QLabel("🧵 48 шагов · 1 цельный трек · WAV 32-bit Float")
+        self.golden_badge.setStyleSheet(
+            "background:#1c1917; border:1px solid #f59e0b; border-radius:8px; "
+            "padding:8px 10px; color:#fbbf24; font-weight:700;"
+        )
+        gr.addWidget(self.golden_badge, 0, 0, 1, 2)
+
         self.seed = QLineEdit()
         self.seed.setPlaceholderText("пусто = случайный")
-        gr.addWidget(QLabel("Версии"), 0, 0)
-        gr.addWidget(self.batch, 0, 1)
-        gr.addWidget(QLabel("Шаги"), 1, 0)
-        gr.addWidget(self.steps, 1, 1)
+        gr.addWidget(QLabel("Seed"), 1, 0)
+        gr.addWidget(self.seed, 1, 1)
         gr.setColumnStretch(1, 1)
-        gr.addWidget(QLabel("Seed"), 2, 0)
-        gr.addWidget(self.seed, 2, 1)
         lay.addWidget(g3)
 
         self.create = QPushButton("Create")
@@ -299,9 +298,10 @@ class CreatePanel(QWidget):
             "ace_minus": self.hybrid.isChecked(),
             "minus_engine": "minimax" if self.mmminus.isChecked() else "",
             "duration": 270,
-            "batch_size": "1" if self.batch.currentIndex() == 0 else "2",
+            # Золотая нить: эталон студии зафиксирован
+            "batch_size": "1",
             "output_format": "wav32",
-            "steps": "32" if self.steps.currentIndex() == 0 else ("48" if self.steps.currentIndex() == 1 else "64"),
+            "steps": "48",
             "source_tokens": "",
             "semantic_tokens": "",
         }
