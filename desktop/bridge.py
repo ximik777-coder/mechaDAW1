@@ -171,12 +171,20 @@ class StudioClient:
     def ai_lyrics(self, topic, style):
         return self._req("POST", "/api/ai_lyrics", {"topic": topic, "style": style})
 
+    def playfile(self, track_id):
+        """PCM-16 play copy URL (converted on the server, cached)."""
+        return self._req("GET", f"/api/tracks/{track_id}/playfile")
+
     # --- files ---
     def download(self, url, dest):
-        """Download /output/... file to dest path. Returns dest."""
+        """Download /output/... file to dest path. Returns dest.
+
+        Long masters (7+ min wav32 = ~180 MB) need more than 60 s when the
+        studio is busy generating, so the socket timeout is generous.
+        """
         if url.startswith("/"):
             url = self.base + url
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        with urllib.request.urlopen(url, timeout=900) as r, open(dest, "wb") as f:
             while True:
                 chunk = r.read(1 << 16)
                 if not chunk:

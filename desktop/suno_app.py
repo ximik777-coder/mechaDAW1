@@ -1487,8 +1487,15 @@ class MainWindow(QMainWindow):
 
     def play_sel(self):
         t = self._track()
-        if t:
-            self.play_url(t.get("url", ""))
+        if not t:
+            return
+        # Play via the server-side PCM-16 copy (float32 masters are often
+        # rejected by Windows Media Foundation); fall back to the master.
+        tid = t["id"]
+        master_url = t.get("url", "")
+        self.run_bg(lambda: self.client.playfile(tid),
+                    on_done=lambda d: self.play_url(d.get("url") or master_url),
+                    on_error=lambda _e: self.play_url(master_url))
 
     def toggle_play(self):
         if not self.player:

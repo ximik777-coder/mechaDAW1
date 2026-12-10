@@ -585,6 +585,34 @@ async def toggle_like(track_id: str):
     return {"ok": True}
 
 
+@app.get("/api/tracks/{track_id}/playfile")
+async def track_playfile(track_id: str):
+    """PCM-16 play copy of a FLOAT master, converted lazily and cached.
+
+    Windows Media Foundation (QMediaPlayer) often refuses 32-bit float WAV,
+    and a 465 s master is ~178 MB, which can also stall while the studio is
+    busy generating. A 16-bit PCM copy plays everywhere and is 4x lighter.
+    The master file itself is NEVER touched.
+    """
+    tracks = load_tracks()
+    t = next((x for x in tracks if x["id"] == track_id), None)
+    fname = os.path.basename(str((t or {}).get("url", "")))
+    if not fname:
+        raise HTTPException(status_code=404, detail="track not found")
+    master = os.path.join(OUTPUT_DIR, fname)
+    base, _ = os.path.splitext(fname)
+    play_name = f"{base}-play.wav"
+    play_path = os.path.join(OUTPUT_DIR, play_name)
+    if not os.path.exists(play_path):
+        if not os.path.exists(master):
+            raise HTTPException(status_code=404, detail="master file missing: " + fname)
+        data, sr = await asyncio.to_thread(sf.read, master, always_2d=True, dtype="float32")
+        pcm = np.clip(data, -1.0, 1.0)
+        await asyncio.to_thread(sf.write, play_path, pcm, sr, format="WAV", subtype="PCM_16")
+        print(f"[Play] PCM-16 copy ready: {play_name} ({os.path.getsize(play_path) // (1 << 20)} MB)")
+    return {"ok": True, "url": f"/output/{play_name}"}
+
+
 @app.get("/api/tracks/{track_id}/timeline")
 async def api_timeline(track_id: str):
     """Chunks with waveform peaks + BPM for the DAW timeline."""
