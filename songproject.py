@@ -24,6 +24,18 @@ from planner import parse_bpm, section_duration
 
 SEC_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 
+# Windows-illegal characters + emoji/surrogates break folder and file names
+# (run #7: title with a trophy emoji -> "[Project] auto-build failed:
+# [WinError 123]"). Track titles keep their emoji in the library; anything
+# that becomes a PATH goes through _safe_name.
+_UNSAFE_RE = re.compile(r"[<>:\"/\\|?*\x00-\x1f\U0001F000-\U0001FAFF\u2600-\u27bf\ufe0f]")
+
+
+def safe_name(name, fallback="part"):
+    """Filesystem-safe name component: emoji, control and reserved chars -> _."""
+    out = _UNSAFE_RE.sub("_", str(name or "")).strip(". ")
+    return out or fallback
+
 
 def projects_dir(output_dir):
     return os.path.join(output_dir, "projects")
@@ -92,6 +104,8 @@ def build(track, output_dir, chunk_cap=90.0):
     tid = track.get("id", "")
     pdir = project_dir(tid, output_dir)
     os.makedirs(pdir, exist_ok=True)
+    # Bulletproofing: any track-title-derived path component is sanitized.
+    title = safe_name(track.get("title", ""), "untitled")
 
     with open(os.path.join(pdir, "lyrics.txt"), "w", encoding="utf-8") as f:
         f.write(str(track.get("lyrics", "") or ""))
@@ -118,7 +132,7 @@ def build(track, output_dir, chunk_cap=90.0):
         src = os.path.join(output_dir, os.path.basename(str(c.get("url", ""))))
         if os.path.basename(str(c.get("url", ""))) and os.path.exists(src):
             name = f"chunk{c.get('chunk', '?')}-{re.sub(r'[^A-Za-z0-9_-]', '_', str(c.get('tag', ''))) or 'part'}.wav"
-            _copy(src, os.path.join(pdir, "chunks", name))
+            _copy(src, os.path.join(pdir, "chunks", safe_name(name, "chunk.wav")))
             chunks.append({"chunk": c.get("chunk"), "tag": c.get("tag", ""), "file": f"chunks/{name}"})
 
     versions = list()
@@ -143,7 +157,7 @@ def build(track, output_dir, chunk_cap=90.0):
     qc = list(track.get("qc") or [])
     os.makedirs(os.path.join(pdir, "reports"), exist_ok=True)
     with open(os.path.join(pdir, "reports", "qc_report.json"), "w", encoding="utf-8") as f:
-        json.dump({"id": tid, "title": track.get("title", ""), "qc": qc}, f, ensure_ascii=False, indent=2)
+        json.dump({"id": tid, "title": title, "qc": qc}, f, ensure_ascii=False, indent=2)
     with open(os.path.join(pdir, "reports", "generation_log.txt"), "w", encoding="utf-8") as f:
         f.write(_generation_log(track))
 

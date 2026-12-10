@@ -84,7 +84,10 @@ projects/<id>/
   `GET /api/benchmark` → отчёт в `logs/benchmark_<date>.json`, кнопка «📊 Бенчмарк» в desktop.
 - [x] per-chunk тайминги: `gen_s` в qc-записи каждого куска супер-режима (оба пути — по нотам и минус+вокал).
 
-## 8. 🥉 Третий движок: MiniMax Music 3 (осторожно) ✅ (Этап 18)
+## 8. 🥉 Третий движок: MiniMax Music 3 — УДАЛЁН из проекта (Этап 18 -> Этап 28.9)
+
+> Историческая запись. По решению переосмысления 3.0 MiniMax полностью удалён:
+> ACE-Step = минус, YuE2 = вокал, Smart Score = вокальная партитура.
 - GGUF: `huggingface.co/audio-cpp/MiniMax-Music3-GGUF`, запуск через `audio.cpp`.
 - Модель 7B — на 8 ГБ VRAM тестировать только в Low VRAM-профиле и вне сессий Гибрида.
 - Подключение по образцу ACE-Step (`acestep.cpp` → третий модуль + env-флаги).

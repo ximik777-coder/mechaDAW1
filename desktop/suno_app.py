@@ -200,12 +200,10 @@ class CreatePanel(QWidget):
         self.smart = QCheckBox("Smart Producer (Авто-сек + Анти-стык)")
         self.smart.setChecked(True)
         self.super_ = QCheckBox("🏆 Супер-режим (минус → вокал → склейка)")
-        self.super_.setStyleSheet("color:#e06d2b;")
+        self.super_.setStyleSheet("color:#f59e0b;")
         self.hybrid = QCheckBox("🧿 Гибрид (минус от ACE-Step)")
         self.hybrid.setStyleSheet("color:#eab308;")
-        self.mmminus = QCheckBox("🧿 Гибрид-2: минус от MiniMax (audio.cpp, 7B)")
-        self.mmminus.setStyleSheet("color:#22d3ee;")
-        for w in (self.inst, self.smart, self.super_, self.hybrid, self.mmminus):
+        for w in (self.inst, self.smart, self.super_, self.hybrid):
             v.addWidget(w)
         lay.addWidget(g2)
         self._hybrid_updating = False
@@ -297,7 +295,6 @@ class CreatePanel(QWidget):
             "auto_duration": self.smart.isChecked(),
             "super_mode": self.super_.isChecked(),
             "ace_minus": self.hybrid.isChecked(),
-            "minus_engine": "minimax" if self.mmminus.isChecked() else "",
             "duration": 270,
             # Золотая нить: эталон студии зафиксирован
             "batch_size": "1",

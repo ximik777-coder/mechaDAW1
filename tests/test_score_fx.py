@@ -100,7 +100,7 @@ class ScoreFxTest(unittest.TestCase):
 
     def test_clip_color_by_section(self):
         self.assertEqual(clip_color("chorus 1"), "#9B78C8")
-        self.assertEqual(clip_color("VERSE"), "#34B37A")
+        self.assertEqual(clip_color("VERSE").lower(), "#34b37a")
         self.assertEqual(clip_color("Intro"), "#5D9BD3")
         self.assertEqual(clip_color("Кусок 9", 2), "#9B78C8")
 

@@ -60,7 +60,7 @@ class SectionTimelineWidget(QWidget):
         if key == self._cache_key and not self._wave_cache.isNull():
             return
         pix = QPixmap(self.size())
-        pix.fill(QColor("#121417"))
+        pix.fill(QColor("#141414"))
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(QColor(LINE), 1))

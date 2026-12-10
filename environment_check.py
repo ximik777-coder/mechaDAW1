@@ -44,7 +44,6 @@ REQUIRED_MODELS = [
 ENGINES = [
     {"name": "yue2", "port": 8087, "path": "/health"},
     {"name": "ace", "port": 8089, "path": "/health"},
-    {"name": "minimax", "port": 8090, "path": "/health"},
 ]
 OLLAMA_URL = "http://127.0.0.1:11434/api/tags"
 NVIDIA_SMI = ("nvidia-smi" if os.name != "nt"
@@ -186,7 +185,7 @@ def _port_free(port, host="127.0.0.1"):
             return False
 
 
-def check_ports(ports=(8087, 8088, 8089, 8090), own=()):
+def check_ports(ports=(8087, 8088, 8089), own=()):
     free, busy = [], []
     for p in ports:
         (free if _port_free(p) else busy).append(p)
@@ -240,7 +239,7 @@ def check_ollama(url=OLLAMA_URL, timeout=2.0):
 
 
 def run_checks(base_dir=None, verify_hash=False, own_ports=(8088,),
-               ports=(8087, 8088, 8089, 8090)):
+               ports=(8087, 8088, 8089)):
     base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
     gpu = _nvidia_query()
     checks = [

@@ -19,6 +19,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+import planner as _planner
 from planner import parse_bpm as _plan_bpm, plan_durations, section_duration
 from version import STUDIO_VERSION
 import benchmark as _benchmark
@@ -40,8 +41,6 @@ from audioops import (_binding_window, _chunk_is_dead, _detect_stutter, _fade_in
 
 YUE_BASE = "http://127.0.0.1:8087"
 ACE_BASE = os.environ.get("ACE_BASE", "http://127.0.0.1:8089")
-MM_BASE = os.environ.get("MM_BASE", "http://127.0.0.1:8090")
-MM_SYNTH_PATH = os.environ.get("MM_SYNTH_PATH", "/synth")
 ENGINE_TIMEOUT_S = float(os.environ.get("ENGINE_TIMEOUT_S", "1800"))
 VRAM_MIN_FREE_MI = float(os.environ.get("VRAM_MIN_FREE_MI", "1500"))
 VRAM_WAIT_S = float(os.environ.get("VRAM_WAIT_S", "90"))
@@ -56,6 +55,16 @@ def _chunk_cap():
 
 def _breather_every():
     return int(_profile()["breather_every"])
+
+def _smart_vocal_score_on() -> bool:
+    """Smart Score Producer (SUPER_VOCAL_SCORE, default on): compose the vocal
+    melody from the lyrics (syllables -> bar grid -> key-scale contour) instead
+    of transcribing the instrumental minus. Run #6 (log 6937f499) proved the
+    transcribed-minus score makes the model PLAY the melody (11/11
+    anchor:score, zero words), while a hand-written VOCAL score made it SING
+    (experiment #7, log 40d642b4: f0 224 Hz, Dm scale followed note for note).
+    '0' falls back to the SheetSage2 transcription of the minus."""
+    return os.environ.get("SUPER_VOCAL_SCORE", "1") not in ("0", "false", "False")
 
 def _super_chunk_abc() -> bool:
     """Per-chunk score anchor (SUPER_CHUNK_ABC, default on): transcribe each
@@ -1252,20 +1261,6 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
             _benchmark.record_event, _logs_dir(), "tokenize",
             time.perf_counter() - t0, _PROFILE["name"])
 
-def _minus_provider(body):
-    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'.
-
-    Гибрид-2 (minus from MiniMax) must not require the ACE-Step Гибрид flag:
-    the UI sends minus_engine='minimax' on its own.
-    """
-    if str(body.get("minus_engine") or "").strip().lower() == "minimax":
-        return "minimax"
-    return "ace"
-
-async def _mm_minus(session, caption, duration):
-    await _vram_guard("minimax minus")
-    return await _engines.mm_minus(session, MM_BASE, MM_SYNTH_PATH, caption, duration, ENGINE_TIMEOUT_S)
-
 _ace_minus_base = _ace_minus
 
 async def _ace_minus(session, caption, duration):
@@ -1282,21 +1277,6 @@ async def _ace_minus(session, caption, duration):
             time.perf_counter() - t0, _PROFILE["name"],
             {"ok": ok, "duration": float(duration or 0.0)})
 
-_mm_minus_base = _mm_minus
-
-async def _mm_minus(session, caption, duration):
-    t0 = time.perf_counter()
-    ok = True
-    try:
-        return await _mm_minus_base(session, caption, duration)
-    except Exception:
-        ok = False
-        raise
-    finally:
-        await asyncio.to_thread(
-            _benchmark.record_event, _logs_dir(), "minimax",
-            time.perf_counter() - t0, _PROFILE["name"],
-            {"ok": ok, "duration": float(duration or 0.0)})
 
 _yue_transcribe_base = _yue_transcribe
 
@@ -1414,11 +1394,10 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 ace_cap = re.sub(r"[a-z\u0430-\u044f\u0451\-]*\s*vocal[a-z\u0430-\u044f\u0451]*(\s+(in|на)\s+[a-z\u0430-\u044f\u0451]+)?", "", style, flags=re.I)
                 ace_cap = re.sub(r"\s*,\s*", ", ", ace_cap).strip(" ,;")
                 ace_cap = (ace_cap + ", " if ace_cap else "") + "instrumental, no vocals"
-                prov = _minus_provider(body)
-                mm_fn = _mm_minus if prov == "minimax" else _ace_minus
-                eng_tag = "MiniMax" if prov == "minimax" else "ACE-Step"
-                minus_tag = "🎵 MiniMax минус" if prov == "minimax" else "🧟 ACE минус"
-                minus_suffix = "mm-minus" if prov == "minimax" else "ace-minus"
+                mm_fn = _ace_minus
+                eng_tag = "ACE-Step"
+                minus_tag = "🧟 ACE минус"
+                minus_suffix = "ace-minus"
                 ACTIVE_JOBS[local_id]["stage"] = f"🧟 Гибрид: минус от {eng_tag} ({int(total_dur)}s)"
                 print(f"[Super] {eng_tag} hybrid: minus caption='{ace_cap}' dur={total_dur:.0f}s")
                 try:
@@ -1598,7 +1577,20 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     voc_dur = max(10.0, min(sec_dur, cap_inst))
                     print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
                     chunk_abc = ""
-                    if _super_chunk_abc():
+                    smart_used = False
+                    if _smart_vocal_score_on() and minus_key:
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): умная партитура"
+                        try:
+                            chunk_abc = _planner.build_vocal_score(
+                                tag, text, sec_dur, bpm,
+                                (minus_key["tonic"], minus_key["mode"]))
+                        except Exception as e:
+                            print(f"[Super] chunk {i + 1}: smart score failed ({e}) - SheetSage2 fallback")
+                            chunk_abc = ""
+                        if chunk_abc:
+                            smart_used = True
+                            print(f"[Super] chunk {i + 1} ({tag}): SMART SCORE ready ({len(chunk_abc.splitlines()) - 5} bars, K:{minus_key['tonic']}{'' if minus_key['mode'] == 'major' else 'm'}) - vocal melody from key scale (experiment #7 mechanism)")
+                    if chunk_abc == "" and _super_chunk_abc():
                         ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): разбор нот минуса (SheetSage2)"
                         try:
                             chunk_abc = await _yue_transcribe(session, inst)
@@ -1663,13 +1655,15 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 qc_anchor = "none"
                 if chunk_abc:
                     # The mechanism that provably sings (abc/cover path): the
-                    # engine follows the transcribed score WITH the lyrics.
-                    # source_tokens binding is accepted by the engine but the
-                    # model clones the song opening instead of singing
-                    # (run #4: 16/16 bound, zero verses).
+                    # engine follows the score WITH the lyrics. source_tokens
+                    # binding is accepted by the engine but the model clones
+                    # the song opening instead of singing (run #4: 16/16 bound,
+                    # zero verses). 'score-vocal' = Smart Score (composed from
+                    # lyrics + key, run #6 showed a transcribed-minus score
+                    # makes the model PLAY instead of sing).
                     vp["abc"] = chunk_abc
                     vp["duration"] = round(sec_dur + 2.5, 2)
-                    qc_anchor = "score"
+                    qc_anchor = "score-vocal" if smart_used else "score"
                 elif codes:
                     vp.update({"source_tokens": codes, "source_start": bind_start, "source_end": src_end})
                     qc_anchor = "tokens"
@@ -2334,7 +2328,6 @@ def _gpu_stats():
 async def api_engines():
     specs = (("YuE2 CUDA Engine", 8087, "/health"),
              ("ACE-Step Engine", 8089, "/health"),
-             ("MiniMax Engine", 8090, "/health"),
              ("Studio", 8088, "/api/health"))
     engines = list()
     for name, port, path in specs:
@@ -2368,7 +2361,7 @@ async def api_engine_terminate(body: dict):
     if pid == os.getpid():
         raise HTTPException(status_code=400, detail="refusing to kill the studio itself")
     known = set()
-    for name in ("YuE2 CUDA Engine", "ACE-Step Engine", "MiniMax Engine", "Studio"):
+    for name in ("YuE2 CUDA Engine", "ACE-Step Engine", "Studio"):
         p = _pidfile_pid(name)
         if p:
             known.add(p)
