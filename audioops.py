@@ -995,6 +995,89 @@ def true_peak_limit(data, sr, ceiling_db=-1.0, oversample=4):
         return data
 
 
+BAND_SRC_LO, BAND_SRC_HI = 6000.0, 11000.0
+BAND_AIR_LO, BAND_AIR_HI = 11000.0, 20000.0
+
+
+def band_refiner_enabled() -> bool:
+    """Stage 29 kill-switch: AUDIOOPS_BAND_REFINER=0 disables the air-band refiner."""
+    return os.environ.get("AUDIOOPS_BAND_REFINER", "1") not in ("0", "false", "False", "off")
+
+
+def _band_mask(freqs, lo, hi, taper_hz):
+    """Raised-cosine band-pass mask in the FFT domain (no ringing edges)."""
+    m = np.zeros_like(freqs)
+    full = (freqs >= lo) & (freqs <= hi)
+    m[full] = 1.0
+    if taper_hz > 0:
+        rise = (freqs >= lo - taper_hz) & (freqs < lo)
+        m[rise] = 0.5 - 0.5 * np.cos(np.pi * (freqs[rise] - (lo - taper_hz)) / taper_hz)
+        fall = (freqs > hi) & (freqs <= hi + taper_hz)
+        m[fall] = 0.5 + 0.5 * np.cos(np.pi * (freqs[fall] - hi) / taper_hz)
+    return m
+
+
+def band_mode_refiner(audio, sr, amount=0.12, drive=3.0, enabled=None):
+    """Qwen-Music "Band-Mode" style air-band refiner (Stage 29, pure numpy).
+
+    Vocoder-based engines (YuE2 / ACE-Step) roll off above ~11 kHz, which
+    sounds dull next to a commercial master. We isolate the 6-11 kHz band,
+    push it through a gentle asymmetric tanh saturator (odd + even
+    harmonics land at 12-33 kHz), keep only the 11-20 kHz part of the
+    generated harmonics, match it to `amount` x the source band RMS and
+    blend it back. The dry signal is untouched below 11 kHz, so seams that
+    were stitched before stay sample-identical in the audible core.
+
+    Returns the input unchanged when disabled, too short, silent, or when the
+    sample rate has no room for an air band (Nyquist < 12 kHz).
+    """
+    if enabled is None:
+        enabled = band_refiner_enabled()
+    if not enabled:
+        return audio
+    try:
+        x = np.asarray(audio)
+        if x.size == 0 or sr / 2.0 <= BAND_SRC_HI + 1000.0:
+            return audio
+        mono_in = x.ndim == 1
+        xf = x.astype(np.float64)
+        if mono_in:
+            xf = xf[:, None]
+        n = xf.shape[0]
+        if n < 2048:
+            return audio
+        freqs = np.fft.rfftfreq(n, 1.0 / sr)
+        src_mask = _band_mask(freqs, BAND_SRC_LO, BAND_SRC_HI, 500.0)
+        air_hi = min(BAND_AIR_HI, sr / 2.0 - 200.0)
+        air_mask = _band_mask(freqs, BAND_AIR_LO, air_hi, 400.0)
+        out = xf.copy()
+        for ch in range(xf.shape[1]):
+            X = np.fft.rfft(xf[:, ch])
+            band = np.fft.irfft(X * src_mask, n)
+            b_rms = float(np.sqrt(np.mean(band ** 2)))
+            if b_rms < 1e-6:
+                continue
+            bn = band / (b_rms * 4.0)
+            sat = np.tanh(drive * (bn + 0.2 * bn * bn)) / drive
+            harm = np.fft.irfft(np.fft.rfft(sat - bn) * air_mask, n)
+            h_rms = float(np.sqrt(np.mean(harm ** 2)))
+            if h_rms < 1e-9:
+                continue
+            out[:, ch] += harm * (amount * b_rms / h_rms)
+        out = out[:, 0] if mono_in else out
+        return out.astype(x.dtype if np.issubdtype(x.dtype, np.floating) else np.float32,
+                          copy=False)
+    except Exception as e:
+        print(f"[BandRefiner] skipped: {e}")
+        return audio
+
+
+def master_bus(data, sr):
+    """Final master chain shared by generation, repaint and rebuild:
+    de-ess -> band-mode air refiner -> soft limiter."""
+    return soft_limit(band_mode_refiner(de_ess(data, sr), sr))
+
+
 def _fit_sample_rate(data, sr, target_sr):
     """Band-limited resampler (windowed-sinc, Kaiser 8.6), anti-aliased on
     downscale, unity DC gain. Replaces linear interpolation (no aliasing,

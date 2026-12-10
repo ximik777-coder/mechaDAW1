@@ -6,6 +6,9 @@ The only automatic-safe repair is `declick` — a median-filter patch around an
 impulse, crossfaded into the surrounding audio (never touches music elsewhere).
 """
 
+import os
+import re
+
 import numpy as np
 
 CLICK_MIN = 0.18
@@ -200,6 +203,159 @@ def declick(data, sr, t, span_s=0.012):
         for ch in range(x.shape[1]):
             x[:, ch] = declick(x[:, ch], sr, t, span_s)
     return x
+
+
+# ---------------------------------------------------------------------------
+# Stage 29: GSPO-Critic (Qwen-Music arXiv:2607.11699, group sequence policy
+# optimisation reward re-used as an offline critic). One scalar reward per
+# generated chunk, so the studio can auto-repaint weak chunks with a fresh
+# seed instead of waiting for the user to hear them.
+#   continuity - no stutter loops / dropouts / clicks
+#   pitch      - vocal f0 sits on the target ABC scale / notes
+#   rms        - loudness envelope is stable (no pumping, no collapse)
+# ---------------------------------------------------------------------------
+
+GSPO_W_CONT, GSPO_W_PITCH, GSPO_W_RMS = 0.45, 0.35, 0.20
+_PC = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_MAJ = (0, 2, 4, 5, 7, 9, 11)
+_MIN = (0, 2, 3, 5, 7, 8, 10)
+_ABC_NOTE_RE = re.compile(r"([\^_=]*)([A-Ga-g])")
+
+
+def gspo_threshold():
+    try:
+        return float(os.environ.get("GSPO_THRESHOLD", "0.55"))
+    except ValueError:
+        return 0.55
+
+
+def abc_target_pcs(abc):
+    """Pitch classes the vocal should sit on: key scale from K: plus every note
+    (with ^/_ accidentals) written in the ABC body. Empty set = no target."""
+    pcs = set()
+    if not abc:
+        return pcs
+    body = []
+    for line in str(abc).splitlines():
+        s = line.strip()
+        m = re.match(r"^K:\s*([A-G])([#b]?)\s*(m(?!aj)|min|minor)?", s, re.I)
+        if m:
+            tonic = (_PC[m.group(1).upper()] + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)) % 12
+            steps = _MIN if m.group(3) else _MAJ
+            pcs.update((tonic + st) % 12 for st in steps)
+            continue
+        if re.match(r"^[A-Za-z]:", s) or s.startswith("%"):
+            continue
+        body.append(re.sub(r'"[^"]*"', " ", s))
+    for acc, note in _ABC_NOTE_RE.findall(" ".join(body)):
+        pc = _PC[note.upper()]
+        pc += acc.count("^") - acc.count("_")
+        pcs.add(pc % 12)
+    return pcs
+
+
+def estimate_f0(data, sr, fmin=80.0, fmax=700.0, frame=2048, max_frames=600,
+                voicing=0.55):
+    """Frame-wise f0 via normalised FFT autocorrelation. Returns an array of
+    f0 (Hz) for voiced frames only."""
+    x = np.asarray(data, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if len(x) < frame * 2 or sr <= 0:
+        return np.zeros(0)
+    hop = max(frame // 2, (len(x) - frame) // max_frames)
+    starts = np.arange(0, len(x) - frame, hop)
+    if not len(starts):
+        return np.zeros(0)
+    frames = np.stack([x[s:s + frame] for s in starts])
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    energy = np.sqrt(np.mean(frames ** 2, axis=1))
+    loud = energy > max(1e-4, 0.1 * float(np.percentile(energy, 90)))
+    frames = frames[loud] * np.hanning(frame)[None, :]
+    if not len(frames):
+        return np.zeros(0)
+    F = np.fft.rfft(frames, 2 * frame, axis=1)
+    ac = np.fft.irfft(np.abs(F) ** 2, axis=1)[:, :frame]
+    ac /= np.maximum(ac[:, :1], 1e-12)
+    lo = max(2, int(sr / fmax))
+    hi = min(frame - 2, int(sr / fmin))
+    if hi <= lo:
+        return np.zeros(0)
+    seg = ac[:, lo:hi]
+    k = np.argmax(seg, axis=1)
+    peak = seg[np.arange(len(seg)), k]
+    lag = (k + lo).astype(np.float64)
+    ok = peak >= voicing
+    return sr / lag[ok]
+
+
+def _pitch_alignment(data, sr, pcs, tol_cents=50.0):
+    if not pcs:
+        return None, 0
+    f0 = estimate_f0(data, sr)
+    if len(f0) < 5:
+        return None, int(len(f0))
+    midi = 69.0 + 12.0 * np.log2(f0 / 440.0)
+    pc = np.mod(midi, 12.0)
+    targets = np.array(sorted(pcs), dtype=np.float64)
+    d = np.abs(pc[:, None] - targets[None, :])
+    d = np.minimum(d, 12.0 - d).min(axis=1)
+    return float(np.mean(d * 100.0 <= tol_cents)), int(len(f0))
+
+
+def _rms_stability(data, sr, win_s=0.2):
+    x = np.asarray(data, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    win = max(16, int(win_s * sr))
+    env = _rms_win(x, win)
+    ref = float(np.percentile(env, 95)) if len(env) else 0.0
+    if ref <= 1e-5:
+        return 0.0
+    active = env[env > ref * 0.05]
+    if len(active) < 3:
+        return 0.5
+    db = 20.0 * np.log10(np.maximum(active, 1e-9))
+    spread = float(np.std(db))
+    jumps = float(np.mean(np.abs(np.diff(db)) > 12.0))
+    return float(np.clip(1.0 - max(0.0, spread - 6.0) / 12.0 - jumps * 2.0, 0.0, 1.0))
+
+
+def gspo_chunk_score(audio, sr, abc_score="", stutter=None):
+    """Weighted quality reward for one generated chunk (0..1, higher = better).
+
+    `stutter` may be a precomputed list of stutter timestamps (audioops
+    _detect_stutter); when None it is computed here. Missing ABC or an
+    unvoiced chunk drops the pitch term and renormalises the weights, so an
+    instrumental chunk is never punished for having no melody.
+    """
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size == 0 or sr <= 0:
+        return {"score": 0.0, "continuity": 0.0, "pitch": None, "rms": 0.0,
+                "voiced": 0, "stutter": [], "ok": False}
+    if stutter is None:
+        try:
+            from audioops import _detect_stutter
+            stutter = _detect_stutter(x if x.ndim > 1 else x[:, None], sr)
+        except Exception:
+            stutter = []
+    stutter = list(stutter or [])
+    drops = detect_dropouts(x, sr)
+    clicks = detect_clicks_robust(x, sr)
+    continuity = max(0.0, 1.0 - 0.25 * len(stutter) - 0.12 * len(drops)
+                     - 0.02 * min(len(clicks), 10))
+    pitch, voiced = _pitch_alignment(x, sr, abc_target_pcs(abc_score))
+    rms = _rms_stability(x, sr)
+    if pitch is None:
+        tot = GSPO_W_CONT + GSPO_W_RMS
+        score = (GSPO_W_CONT * continuity + GSPO_W_RMS * rms) / tot
+    else:
+        score = GSPO_W_CONT * continuity + GSPO_W_PITCH * pitch + GSPO_W_RMS * rms
+    score = round(float(np.clip(score, 0.0, 1.0)), 3)
+    return {"score": score, "continuity": round(continuity, 3),
+            "pitch": None if pitch is None else round(pitch, 3),
+            "rms": round(rms, 3), "voiced": voiced, "stutter": stutter,
+            "ok": score >= gspo_threshold()}
 
 
 def _median1d(a, k):

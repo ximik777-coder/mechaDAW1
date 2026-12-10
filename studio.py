@@ -36,7 +36,8 @@ from audioops import (_binding_window, _chunk_is_dead, _detect_stutter, _fade_in
                      _fade_out_pos, _final_fade, _fit_sample_rate, _moving_average,
                      _parse_bpm, _rms_env, _sniff_audio, _snap_beat, _spectrum_bands,
                      _trim_fade_tail, _trim_loop_tail, _trim_silence_gaps, _waveform_peaks,
-                     de_ess, glue_chunks, postprocess_audio, smooth_seams, soft_limit,
+                     band_mode_refiner, de_ess, glue_chunks, master_bus, postprocess_audio,
+                     smooth_seams, soft_limit,
                      trim_parasitic_tail)
 
 YUE_BASE = "http://127.0.0.1:8087"
@@ -945,7 +946,7 @@ async def api_rebuild(body: dict):
     if not _eq.is_neutral(eq_l, eq_m, eq_h):
         glued = await asyncio.to_thread(_eq.apply, glued, sr_ref, eq_l, eq_m, eq_h)
         print(f"[Rebuild] EQ applied: low={eq_l:+.1f} mid={eq_m:+.1f} high={eq_h:+.1f} dB")
-    glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+    glued = await asyncio.to_thread(lambda g: master_bus(g, sr_ref), glued)
     ver = int(t.get("version", 0) or 0) + 1
     nname = f"{track_id}-v{ver}.wav"
     while os.path.exists(os.path.join(OUTPUT_DIR, nname)):
@@ -1364,6 +1365,70 @@ def _abc_unfold(abc, n):
         return abc
     return "\n".join(header + body * n) + "\n"
 
+def _gspo_repaint_on() -> bool:
+    """Stage 29 GSPO auto-repaint (default on). SUPER_GSPO_REPAINT=0 keeps the
+    critic score in QC but never regenerates automatically."""
+    return os.environ.get("SUPER_GSPO_REPAINT", "1") not in ("0", "false", "False")
+
+
+def _gspo_max_retries() -> int:
+    try:
+        return max(0, min(2, int(os.environ.get("GSPO_MAX_RETRIES", "2"))))
+    except ValueError:
+        return 2
+
+
+def _gspo_qc_fields(q, gs):
+    """Merge a GSPO-Critic result into one QC row (in place, returns q)."""
+    if not gs:
+        return q
+    q["gspo"] = gs.get("score")
+    q["gspo_parts"] = {k: gs.get(k) for k in ("continuity", "pitch", "rms", "voiced")}
+    q["gspo_flag"] = not gs.get("ok", True)
+    if gs.get("auto_repaint"):
+        q["auto_repaint"] = gs["auto_repaint"]
+    if q["gspo_flag"]:
+        why = q.get("why", "ok")
+        q["why"] = ("" if why in ("", "ok") else why + "; ") + f"GSPO {gs.get('score', 0):.2f}"
+    return q
+
+
+async def _gspo_autorepaint(local_id, session, vp, data, sr, abc_score, label):
+    """Score a fresh chunk with the GSPO-Critic; if it is below threshold,
+    regenerate with a fresh seed (up to GSPO_MAX_RETRIES=2) and keep the best
+    take. Engine errors during a retry keep the take we already have."""
+    try:
+        best = await asyncio.to_thread(_repair.gspo_chunk_score, data, sr, abc_score)
+    except Exception as e:
+        print(f"[GSPO] {label}: critic failed ({e}) - skipped")
+        return data, sr, None
+    best_data, best_sr = data, sr
+    tries = 0
+    if _gspo_repaint_on():
+        while not best["ok"] and tries < _gspo_max_retries():
+            if local_id not in ACTIVE_JOBS:
+                break
+            tries += 1
+            new_seed = random.randint(1, 2 ** 31 - 1)
+            ACTIVE_JOBS[local_id]["stage"] = f"{label}: GSPO {best['score']:.2f} - авто-репейнт {tries}/{_gspo_max_retries()}"
+            print(f"[GSPO] {label}: score {best['score']:.2f} < {_repair.gspo_threshold():.2f} - auto-repaint {tries} (seed {new_seed})")
+            vp2 = dict(vp, seed=new_seed, lm_seed=new_seed)
+            try:
+                voc2 = await _yue_synth(session, vp2)
+                d2, s2 = sf.read(io.BytesIO(voc2), always_2d=True)
+            except Exception as e:
+                print(f"[GSPO] {label}: auto-repaint {tries} failed ({e}) - keeping current take")
+                break
+            if _chunk_is_dead(d2, s2):
+                continue
+            g2 = await asyncio.to_thread(_repair.gspo_chunk_score, d2, s2, abc_score)
+            if g2["score"] > best["score"]:
+                best, best_data, best_sr = g2, d2, s2
+    best = dict(best)
+    best["auto_repaint"] = tries
+    print(f"[GSPO] {label}: score {best['score']:.2f} (cont {best['continuity']}, pitch {best['pitch']}, rms {best['rms']}){' after ' + str(tries) + ' auto-repaint(s)' if tries else ''}")
+    return best_data, best_sr, best
+
 async def _run_super_job(local_id, title, style, lyrics, body):
     steps = 48  # Золотая нить: фиксированный шаг диффузии (эталон студии)
     try:
@@ -1520,13 +1585,18 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                             return
                         data, sr = sf.read(io.BytesIO(voc), always_2d=True)
                         retried = True
+                    data, sr, gs = await _gspo_autorepaint(
+                        local_id, session, vp, data, sr, frag,
+                        f"Кусок {wi + 1}/{len(windows)} ({w_tags})")
+                    if local_id not in ACTIVE_JOBS:
+                        return
                     if sr_ref is None:
                         sr_ref = sr
                     else:
                         data, sr = _fit_sample_rate(data, sr, sr_ref)
                     data = trim_parasitic_tail(data, sr)
                     n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                    qc.append({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5, "gen_s": round(time.perf_counter() - t0, 1)})
+                    qc.append(_gspo_qc_fields({"chunk": len(qc) + 1, "tag": w_tags, "seams": n_seams, "ref": True, "retry": retried, "w_off": w_off, "w_dur": w_dur, "lyr": sec_lyr, "dur": w_dur + 2.5, "gen_s": round(time.perf_counter() - t0, 1)}, gs))
                     chunks.append(data.astype(np.float32))
                     _breather_bump()
             for i, (tag, text) in enumerate(() if abc_score else sections):
@@ -1742,14 +1812,19 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         return
                     data, sr = sf.read(io.BytesIO(voc), always_2d=True)
                     retried = True
-                data, sr = sf.read(io.BytesIO(voc), always_2d=True)
+                gspo_abc = chunk_abc or (f"K:{minus_key['tonic']}{'' if minus_key['mode'] == 'major' else 'm'}" if minus_key else "")
+                data, sr, gs = await _gspo_autorepaint(
+                    local_id, session, vp, data, sr, gspo_abc,
+                    f"Кусок {i + 1}/{len(sections)} ({tag})")
+                if local_id not in ACTIVE_JOBS:
+                    return
                 if sr_ref is None:
                     sr_ref = sr
                 else:
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
                 n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(chunk_abc or codes), "anchor": qc_anchor, "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)})
+                qc.append(_gspo_qc_fields({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(chunk_abc or codes), "anchor": qc_anchor, "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)}, gs))
                 chunks.append(data.astype(np.float32))
                 _breather_bump()
             if not chunks:
@@ -1759,7 +1834,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
             glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
-            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+            glued = await asyncio.to_thread(lambda g: master_bus(g, sr_ref), glued)
             buf = io.BytesIO()
             sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
             tid = uuid.uuid4().hex[:10]
@@ -1897,7 +1972,7 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed, lyrics_override="
             glued = await asyncio.to_thread(_trim_silence_gaps, glued, sr_ref, bpm=bpm)
             glued = await asyncio.to_thread(_trim_loop_tail, glued, sr_ref)
             glued = await asyncio.to_thread(_final_fade, glued, sr_ref)
-            glued = await asyncio.to_thread(lambda g: soft_limit(de_ess(g, sr_ref)), glued)
+            glued = await asyncio.to_thread(lambda g: master_bus(g, sr_ref), glued)
             buf = io.BytesIO()
             sf.write(buf, glued, sr_ref, format="WAV", subtype="FLOAT")
             tid = uuid.uuid4().hex[:10]
@@ -1914,10 +1989,13 @@ async def _run_repaint_job(local_id, track_id, chunk_no, seed, lyrics_override="
                     chunk_files.append({"tag": c.get("tag", ""), "url": f"/output/{cfname}", "chunk": chunk_no})
                 else:
                     chunk_files.append(dict(c))
+            gs_new = await asyncio.to_thread(_repair.gspo_chunk_score, new_chunk, sr_ref, abc or "")
             qc_new = [dict(x) for x in (t.get("qc") or [])]
             for x in qc_new:
                 if x.get("chunk") == chunk_no:
                     x["repainted"] = True
+                    x.pop("stutter", None)
+                    _gspo_qc_fields(x, gs_new)
             duration = int(round(sf.info(os.path.join(OUTPUT_DIR, fname)).duration))
             tracks.insert(0, {
                 "id": tid,
