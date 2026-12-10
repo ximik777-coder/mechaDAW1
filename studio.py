@@ -242,6 +242,12 @@ def _spawn_yue():
     if not cmd or (not cmd[0].startswith(sys.executable) and not os.path.exists(cmd[0])):
         print("[Engine] cannot relaunch: engine executable not found in engine_win/")
         return False
+    lm = _launcher_mod()
+    if lm is not None and hasattr(lm, "wait_vram_free"):
+        try:  # avoid the classic crash on CUDA self-test into a busy GPU
+            lm.wait_vram_free()
+        except Exception:
+            pass
     log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
     os.makedirs(log_dir, exist_ok=True)
     log = open(os.path.join(log_dir, "yue2_cuda_engine.log"), "ab", buffering=0)
@@ -276,6 +282,17 @@ async def engine_restart(reason=""):
         if not supervised and not _spawn_yue():
             return False
         ok = await _wait_engine_health()
+        if not ok and not supervised:
+            # classic VRAM-release race: one more try after the driver frees memory
+            print("[Engine] revive attempt 2: waiting for VRAM to drain...")
+            lm = _launcher_mod()
+            if lm is not None and hasattr(lm, "wait_vram_free"):
+                try:
+                    lm.wait_vram_free()
+                except Exception:
+                    pass
+            if _spawn_yue():
+                ok = await _wait_engine_health()
         print(f"[Engine] restart #{n}: {'OK' if ok else 'FAILED (no health response)'}")
         return ok
 OUTPUT_DIR = os.path.abspath("output")
