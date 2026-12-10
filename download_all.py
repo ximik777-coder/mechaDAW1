@@ -126,6 +126,165 @@ def safe_extract(zf, dest):
     zf.extractall(dest)
 
 
+# ---------------------------------------------------------------------------
+# Stage 29: structured component registry for the in-app "Движки и Модели"
+# manager (studio.py /api/models/*) and the first-run setup wizard. The CLI
+# path (main) is unchanged; these helpers add per-component status, a
+# progress-reporting fetch and cancellation without any new dependency.
+# ---------------------------------------------------------------------------
+
+YUE_EXE_CANDIDATES = ("yue2-server.exe", "yue-server.exe")
+CUDA_DLLS = ("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+
+COMPONENTS = {
+    "yue2": {
+        "label": "YuE2-3B GGUF", "port": 8087, "required": True,
+        "files": [d for d in downloads if d[1].startswith("models/YuE2")],
+    },
+    "heads": {
+        "label": "MERT / Tokenizer", "port": 8087, "required": True,
+        "files": [d for d in downloads if d[1].startswith("models/") and not d[1].startswith("models/YuE2")],
+    },
+    "cuda": {
+        "label": "CUDA binaries", "port": 8087, "required": True,
+        "files": [d for d in downloads if d[1].startswith("engine_win/")],
+        "extract": "engine_win/yue2-cpp-windows.zip",
+    },
+    "ace": {
+        "label": "ACE-Step 1.5 GGUF", "port": 8089, "required": False,
+        "files": ([(ACE_BIN_URL + n, "acestep/" + n) for n in ACE_BINS]
+                  + [(ACE_MODEL_URL + n, "acestep/models/" + n) for n in ACE_MODELS]),
+    },
+}
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+def _rel(root, dest):
+    return os.path.join(root, *dest.split("/")) if root else dest
+
+
+def component_status(name, root=None):
+    """Install status of one component: per-file presence, size on disk and
+    sha256 manifest verification state (baseline recorded / missing)."""
+    comp = COMPONENTS[name]
+    man_path = _rel(root, MANIFEST_FILE)
+    try:
+        with open(man_path, encoding="utf-8") as f:
+            man = json.load(f)
+    except Exception:
+        man = {}
+    files, have, size = [], 0, 0
+    for _url, dest in comp["files"]:
+        path = _rel(root, dest)
+        ok = os.path.exists(path) and os.path.getsize(path) > 10000
+        sz = os.path.getsize(path) if ok else 0
+        size += sz
+        have += 1 if ok else 0
+        files.append({"dest": dest, "present": ok, "bytes": sz,
+                      "sha256": "manifest" if dest in man else ("none" if ok else "missing")})
+    extracted = True
+    if name == "cuda":
+        eng = _rel(root, "engine_win")
+        extracted = any(os.path.exists(os.path.join(eng, e)) for e in YUE_EXE_CANDIDATES)
+    total = len(comp["files"])
+    installed = have == total and extracted
+    verified = installed and all(f["sha256"] == "manifest" for f in files)
+    return {"name": name, "label": comp["label"], "port": comp["port"],
+            "required": comp["required"], "installed": installed,
+            "verified": verified, "present": have, "total": total,
+            "bytes": size, "extracted": extracted, "files": files}
+
+
+def all_status(root=None):
+    return [component_status(n, root) for n in COMPONENTS]
+
+
+def missing_required(root=None):
+    """Labels of required components that are not installed (wizard trigger)."""
+    return [s["label"] for s in all_status(root) if s["required"] and not s["installed"]]
+
+
+def fetch_progress(url, dest, progress=None, cancel=None, force=False, root=None, chunk=1 << 20):
+    """Streaming download with progress callback(done, total) and a cancel
+    event; resumes .part files via HTTP Range (Докачать). Same sha256
+    manifest contract as fetch()."""
+    path = _rel(root, dest)
+    man_path = _rel(root, MANIFEST_FILE)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    try:
+        with open(man_path, encoding="utf-8") as f:
+            man = json.load(f)
+    except Exception:
+        man = {}
+    want = man.get(dest)
+    if not force and os.path.exists(path) and os.path.getsize(path) > 10000:
+        if not want:
+            man[dest] = sha256_of(path)
+            _save_manifest_at(man_path, man)
+            return "baseline"
+        if sha256_of(path) == want:
+            return "ok"
+    tmp = path + ".part"
+    start = os.path.getsize(tmp) if (os.path.exists(tmp) and not force) else 0
+    req = urllib.request.Request(url, headers={"User-Agent": "SunoLocal/2.2"})
+    if start:
+        req.add_header("Range", f"bytes={start}-")
+    with urllib.request.urlopen(req, timeout=60) as r:
+        if start and getattr(r, "status", 200) != 206:
+            start = 0
+        total = int(r.headers.get("Content-Length") or 0) + start
+        done = start
+        with open(tmp, "ab" if start else "wb") as f:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled(dest)
+                b = r.read(chunk)
+                if not b:
+                    break
+                f.write(b)
+                done += len(b)
+                if progress:
+                    progress(done, total)
+    digest = sha256_of(tmp)
+    if want and digest != want and not force:
+        os.remove(tmp)
+        raise RuntimeError(f"sha256 mismatch for {dest}")
+    os.replace(tmp, path)
+    man[dest] = digest
+    _save_manifest_at(man_path, man)
+    return "downloaded"
+
+
+def _save_manifest_at(path, m):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def install_component(name, progress=None, log=None, cancel=None, force=False, root=None):
+    """Download (or resume / refresh with force=True) every file of a component
+    and extract the engine zip. progress(file_idx, n_files, done, total)."""
+    comp = COMPONENTS[name]
+    n = len(comp["files"])
+    for i, (url, dest) in enumerate(comp["files"]):
+        if log:
+            log(f"[{comp['label']}] {dest}")
+        res = fetch_progress(url, dest, progress=(lambda d, t, i=i: progress(i, n, d, t)) if progress else None,
+                             cancel=cancel, force=force, root=root)
+        if log:
+            log(f"[{comp['label']}] {dest}: {res}")
+    if comp.get("extract"):
+        with zipfile.ZipFile(_rel(root, comp["extract"]), "r") as z:
+            safe_extract(z, _rel(root, "engine_win"))
+        if log:
+            log(f"[{comp['label']}] engine extracted to engine_win")
+    return component_status(name, root)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Suno Local downloader")
     ap.add_argument("--ace", action="store_true",

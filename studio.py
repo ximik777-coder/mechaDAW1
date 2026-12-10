@@ -2634,6 +2634,128 @@ async def api_sysload():
         "profile": _PROFILE["name"],
     }
 
+# ---------------------------------------------------------------------------
+# Stage 29: Engines & Models Manager ("Движки и Модели") + first-run wizard.
+# One background download job at a time (urllib streaming in a daemon thread
+# -> no event-loop blocking); progress / speed / log polled by the desktop UI.
+# ---------------------------------------------------------------------------
+
+_DL_LOCK = threading.Lock()
+_DL_STATE = {"running": False, "component": None, "file_idx": 0, "files": 0,
+             "done": 0, "total": 0, "speed_mbps": 0.0, "error": None,
+             "finished": False, "log": list()}
+_DL_CANCEL = threading.Event()
+
+
+def _dl_base():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _dl_log(msg):
+    with _DL_LOCK:
+        _DL_STATE["log"].append(msg)
+        del _DL_STATE["log"][:-200]
+    print(f"[Models] {msg}")
+
+
+def _port_open(port, host="127.0.0.1", timeout=0.3):
+    import socket
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _dl_worker(names, force):
+    import download_all as _dl
+    t0, last_done = time.time(), [0, time.time()]
+
+    def _progress(i, n, done, total):
+        now = time.time()
+        with _DL_LOCK:
+            dt = now - last_done[1]
+            if dt >= 0.5:
+                _DL_STATE["speed_mbps"] = round(max(0, done - last_done[0]) / dt / 2**20, 2)
+                last_done[0], last_done[1] = done, now
+            _DL_STATE.update(file_idx=i + 1, files=n, done=done, total=total)
+
+    try:
+        for name in names:
+            with _DL_LOCK:
+                _DL_STATE["component"] = name
+                last_done[0] = 0
+            _dl.install_component(name, progress=_progress, log=_dl_log,
+                                  cancel=_DL_CANCEL, force=force, root=_dl_base())
+        _dl_log(f"готово за {round(time.time() - t0)} с")
+    except _dl.DownloadCancelled:
+        _dl_log("отменено пользователем (файл .part сохранён - можно докачать)")
+        with _DL_LOCK:
+            _DL_STATE["error"] = "cancelled"
+    except Exception as e:
+        _dl_log(f"ошибка: {e}")
+        with _DL_LOCK:
+            _DL_STATE["error"] = str(e)
+    finally:
+        with _DL_LOCK:
+            _DL_STATE["running"] = False
+            _DL_STATE["finished"] = True
+
+
+@app.get("/api/models/status")
+async def api_models_status():
+    """Per-component install / size / sha256 / port status for the manager."""
+    import download_all as _dl
+    comps = await asyncio.to_thread(_dl.all_status, _dl_base())
+    for c in comps:
+        c["port_online"] = await asyncio.to_thread(_port_open, c["port"])
+    return {"components": comps,
+            "missing_required": [c["label"] for c in comps if c["required"] and not c["installed"]],
+            "download": await api_models_progress()}
+
+
+@app.post("/api/models/download")
+async def api_models_download(request: Request):
+    """Start "Скачать / Докачать" (force=false) or "Обновить с HuggingFace"
+    (force=true) for one component, a list, or "all" (required + ACE)."""
+    import download_all as _dl
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    comp = body.get("component", "all")
+    names = list(_dl.COMPONENTS) if comp == "all" else (
+        [c for c in _dl.COMPONENTS if _dl.COMPONENTS[c]["required"]] if comp == "required"
+        else [comp] if isinstance(comp, str) else list(comp))
+    bad = [n for n in names if n not in _dl.COMPONENTS]
+    if bad:
+        raise HTTPException(400, f"unknown component(s): {', '.join(bad)}")
+    with _DL_LOCK:
+        if _DL_STATE["running"]:
+            raise HTTPException(409, "download already running")
+        _DL_STATE.update(running=True, component=names[0], file_idx=0, files=0, done=0,
+                         total=0, speed_mbps=0.0, error=None, finished=False, log=list())
+    _DL_CANCEL.clear()
+    threading.Thread(target=_dl_worker, args=(names, bool(body.get("force"))),
+                     daemon=True, name="models-download").start()
+    return {"ok": True, "components": names}
+
+
+@app.get("/api/models/progress")
+async def api_models_progress():
+    with _DL_LOCK:
+        st = dict(_DL_STATE)
+        st["log"] = list(_DL_STATE["log"][-50:])
+    st["pct"] = round(100.0 * st["done"] / st["total"], 1) if st["total"] else 0.0
+    return st
+
+
+@app.post("/api/models/cancel")
+async def api_models_cancel():
+    _DL_CANCEL.set()
+    return {"ok": True}
+
+
 @app.on_event("startup")
 async def _startup_jobs():
     await asyncio.to_thread(_jobs_restore)

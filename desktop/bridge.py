@@ -127,6 +127,26 @@ class StudioClient:
     def benchmark(self):
         return self._req("GET", "/api/benchmark")
 
+    # --- Stage 29: Engines & Models Manager ---
+    def models_status(self):
+        return self._req("GET", "/api/models/status")
+
+    def models_download(self, component="all", force=False):
+        return self._req("POST", "/api/models/download",
+                         {"component": component, "force": bool(force)})
+
+    def models_progress(self):
+        return self._req("GET", "/api/models/progress")
+
+    def models_cancel(self):
+        return self._req("POST", "/api/models/cancel")
+
+    def profiles(self):
+        return self._req("GET", "/api/profiles")
+
+    def vram(self):
+        return self._req("GET", "/api/vram")
+
     def profiles_get(self):
         return self._req("GET", "/api/profiles")
 

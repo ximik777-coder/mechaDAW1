@@ -23,6 +23,8 @@ from theme import QSS, ACCENT  # noqa: E402
 from widgets import (GpuDashboard, MixerPanel, SpectrumView,
                      TrackDelegate, EQCurve)  # noqa: E402
 from widgets_kenny import SectionTimelineWidget  # noqa: E402
+from widgets_pro import ModelsManagerDialog, RotaryKnob, SpectrumAnalyzer  # noqa: E402
+from theme import AUDIO_BADGE  # noqa: E402
 from planner import parse_bpm, section_duration  # noqa: E402
 from PySide6.QtCore import Qt, QSettings, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut  # noqa: E402
@@ -561,7 +563,7 @@ class EffectsPanel(QWidget):
         t.setObjectName("head")
         t.setStyleSheet(f"color:{ACCENT};")
         lay.addWidget(t)
-        self.spec = SpectrumView()
+        self.spec = SpectrumAnalyzer()
         lay.addWidget(self.spec, 1)
         eq_title = QLabel("🎚 3-полосный EQ")
         eq_title.setObjectName("muted")
@@ -588,6 +590,23 @@ class EffectsPanel(QWidget):
         eq_grid.addWidget(QLabel("Верх"), 2, 0)
         eq_grid.addWidget(self.eq_high, 2, 1)
         eq_grid.addWidget(self.eq_lab, 3, 0, 1, 2)
+        # Stage 29: rotary knobs drive the (hidden) sliders, which stay the
+        # single source of truth for eq_values() / rebuild payload.
+        krow = QHBoxLayout()
+        self.knobs = []
+        for name, sl in (("LOW 250", self.eq_low), ("MID 1k", self.eq_mid), ("HIGH 4k", self.eq_high)):
+            k = RotaryKnob(name, -120, 120, sl.value())
+            k.valueChanged.connect(sl.setValue)
+            sl.valueChanged.connect(k.setValue)
+            krow.addWidget(k)
+            self.knobs.append(k)
+            sl.hide()
+        krow.addStretch(1)
+        for r in range(3):
+            item = eq_grid.itemAtPosition(r, 0)
+            if item and item.widget():
+                item.widget().hide()
+        lay.addLayout(krow)
         lay.addLayout(eq_grid)
         grid = QGridLayout()
         self.fade_in = QSlider(Qt.Horizontal)
@@ -682,7 +701,7 @@ class MainWindow(QMainWindow):
         self.tracks = []
         self.jobs = []
         self.selected_id = None
-        self.setWindowTitle("Suno Local Studio")
+        self.setWindowTitle("Suno Local v2.2 Pro - MechaDAW")
         self.resize(1280, 820)
         st = QSettings("SunoLocal", "Studio")
         geom = st.value("hub/geometry")
@@ -695,6 +714,9 @@ class MainWindow(QMainWindow):
 
         # --- status strip ---
         srow = QHBoxLayout()
+        brand = QLabel("SUNO LOCAL v2.2 PRO")
+        brand.setObjectName("brand")
+        srow.addWidget(brand)
         self.dot = QLabel("●")
         self.dot.setStyleSheet("color:#d94854;")
         self.stat = QLabel("Бэкенд не отвечает — запусти start_suno.bat")
@@ -714,9 +736,20 @@ class MainWindow(QMainWindow):
         self.gpu_btn.setToolTip("Gold Compute Dashboard: GPU/VRAM/Temp/Power + процессы")
         self.gpu_btn.clicked.connect(self.open_gpu)
         srow.addWidget(self.gpu_btn)
+        self.models_btn = QPushButton("Движки и Модели")
+        self.models_btn.setToolTip("Статус/загрузка YuE2, MERT, CUDA и ACE-Step: докачка, sha256, порты")
+        self.models_btn.clicked.connect(self.open_models)
+        srow.addWidget(self.models_btn)
         self.hw = QLabel("")
         self.hw.setObjectName("muted")
         srow.addWidget(self.hw)
+        self.pill_gpu = QLabel("GPU --")
+        self.pill_vram = QLabel("VRAM --")
+        self.pill_cpu = QLabel("CPU --")
+        for pl in (self.pill_gpu, self.pill_vram, self.pill_cpu):
+            pl.setObjectName("pill")
+            srow.addWidget(pl)
+        self._pill_kind = {}
         root.addLayout(srow)
 
         # --- generation progress row ---
@@ -895,6 +928,10 @@ class MainWindow(QMainWindow):
         prow.addWidget(self.seek, 3)
         prow.addWidget(QLabel("🔊"))
         prow.addWidget(self.vol)
+        badge = QLabel(AUDIO_BADGE)
+        badge.setObjectName("pillOk")
+        badge.setToolTip("Формат финального рендера: master_bus -> 48 kHz / 32-bit float")
+        prow.addWidget(badge)
         root.addLayout(prow)
 
         self.tl_bpm = 120
@@ -908,6 +945,8 @@ class MainWindow(QMainWindow):
         self.t_ui = QTimer(self)
         self.t_ui.timeout.connect(self._ui_tick)
         self.t_ui.start(1000)
+        self.models_win = None
+        QTimer.singleShot(2500, self._first_run_check)
 
     def closeEvent(self, ev):
         poll = getattr(self, "_poll", None)
@@ -1114,6 +1153,46 @@ class MainWindow(QMainWindow):
         if d.get("vram"):
             parts.append(f"VRAM {d['vram']['used_gb']}/{d['vram']['total_gb']}G")
         self._set_if_changed(self.hw, " • ".join(parts))
+        self._update_pills(d)
+
+    def _set_pill(self, lab, text, kind):
+        self._set_if_changed(lab, text)
+        if self._pill_kind.get(id(lab)) != kind:
+            self._pill_kind[id(lab)] = kind
+            lab.setObjectName(kind)
+            lab.style().unpolish(lab)
+            lab.style().polish(lab)
+
+    @staticmethod
+    def _load_kind(pct):
+        if pct is None:
+            return "pill"
+        return "pillBad" if pct >= 92 else "pillWarn" if pct >= 75 else "pillOk"
+
+    def _update_pills(self, d):
+        gpu = d.get("gpu")
+        self._set_pill(self.pill_gpu, f"GPU {gpu}%" if gpu is not None else "GPU n/a", self._load_kind(gpu))
+        v = d.get("vram")
+        if v:
+            self._set_pill(self.pill_vram, f"VRAM {v['used_gb']}/{v['total_gb']}G", self._load_kind(v.get("pct")))
+        else:
+            self._set_pill(self.pill_vram, "VRAM n/a", "pill")
+        cpu = d.get("cpu")
+        self._set_pill(self.pill_cpu, f"CPU {cpu}%" if cpu is not None else "CPU n/a", self._load_kind(cpu))
+
+    def open_models(self, wizard=False):
+        if self.models_win is not None and self.models_win.isVisible():
+            self.models_win.raise_()
+            return
+        self.models_win = ModelsManagerDialog(self, wizard=wizard)
+        self.models_win.show()
+
+    def _first_run_check(self):
+        """Open the setup wizard when required components are missing."""
+        def _done(d):
+            if (d or {}).get("missing_required"):
+                self.open_models(wizard=True)
+        self.run_bg(self.client.models_status, _done, on_error=lambda _e: None)
 
     # ---------- actions ----------
     def submit(self):
