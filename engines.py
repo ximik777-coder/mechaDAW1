@@ -118,7 +118,23 @@ async def yue_synth(session, base, payload, timeout_s, log_oom=None, on_oom=None
             detail = json.dumps({k: v for k, v in fail.items() if k != "status"}, ensure_ascii=False)[:500]
         except Exception:
             detail = ""
-        raise RuntimeError(f"engine job failed{': ' + detail if detail else ''} "
+        hint = ""
+        if not detail and payload.get("source_tokens"):
+            # yue2-cpp answers a failed binding job with an empty body {}.
+            # The most common cause is a binding window outside the token
+            # stream - surface the arithmetic so the log alone explains it.
+            try:
+                n_tok = len([x for x in str(payload["source_tokens"]).split(",") if x.strip()])
+                codes_s = n_tok / 25.0
+                ss = float(payload.get("source_start") or 0.0)
+                se = payload.get("source_end")
+                se = float(se) if se is not None and float(se) >= 0 else ss + 8.0
+                if ss > 0.5 or se > codes_s + 0.5:
+                    hint = (f" (binding window {ss:.1f}-{se:.1f}s vs codes length "
+                            f"{codes_s:.1f}s - offset beyond the token stream is the usual cause)")
+            except Exception:
+                hint = ""
+        raise RuntimeError(f"engine job failed{': ' + detail if detail else ''}{hint} "
                            f"[payload: steps={payload.get('steps')}, "
                            f"source_tokens={bool(payload.get('source_tokens'))}, "
                            f"n_codes={len(str(payload.get('source_tokens') or '').split(','))}]")
