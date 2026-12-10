@@ -737,6 +737,9 @@ def match_seam_loudness(a, b, sr, window_s=2.0, max_gain_db=2.0):
         ramp = np.linspace(g, 1.0, min(len(b), sr * 4))[:, None]
         b = b.copy()
         b[:len(ramp)] *= ramp
+        # Run #8 defect (d): sections sounded at different vocal levels and the
+        # log was silent about it - make the per-seam match observable.
+        print(f"[Glue] seam loudness match: {g_db:+.1f} dB (lufs {l_b:.1f} -> {l_a:.1f})")
         return b
     except Exception:
         return b

@@ -1648,7 +1648,23 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     src_end = src_start + voc_dur
                 print(f"[Super] chunk {i + 1} ({tag}): binding {bind_start:.1f}-{src_end:.1f}s of chunk codes (codes={'yes' if codes else 'no'}), global pos {src_start:.1f}s, chunk span {total_dur:.1f}s -> next chunk at {sec_lens[-1]:.1f}s")
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style_i, "lyrics": sec_lyr + ("\n[Fade Out]\n[End]" if i == len(sections) - 1 else ""), "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                # Run #8 (chunk 2, Verse 1 cut at 01:11: "Гра..."): the vocal's
+                # last line landed exactly at the generated-audio end, so the
+                # seam crossfade amputated it mid-word. Give the vocal request
+                # a small tail reserve PAST the timeline advance (sec_lens keeps
+                # advancing by total_dur - the timeline does not drift): the
+                # glue fades out at the detected musical position and the extra
+                # tail is consumed by the seam. Kill-switch: SUPER_TAIL_RESERVE=0.
+                try:
+                    _tail = float(os.environ.get("SUPER_TAIL_RESERVE", "1.5"))
+                except ValueError:
+                    _tail = 1.5
+                if _tail < 0:
+                    _tail = 0.0
+                vp_dur = total_dur + (_tail if inst is not None else 0.0)
+                if vp_dur != total_dur:
+                    print(f"[Super] chunk {i + 1} ({tag}): vocal tail reserve +{_tail:.1f}s (span {total_dur:.1f}s -> request {vp_dur:.1f}s, timeline unchanged)")
+                vp = {"style": style_i, "lyrics": sec_lyr + ("\n[Fade Out]\n[End]" if i == len(sections) - 1 else ""), "cot": "full", "duration": vp_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
