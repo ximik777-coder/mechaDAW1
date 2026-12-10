@@ -190,14 +190,102 @@ def _alloc_bars(syls, bars):
     return alloc
 
 
+_VOWELS_RE = re.compile(r"[аеёиоуыэюяaeiouy]", re.I)
+_CYR_RE = re.compile(r"[а-яё]", re.I)
+_ACCENT = "!>!"
+
+
+def melody_cot_on() -> bool:
+    """Stage 29 Melody-CoT (Qwen-Music arXiv:2607.11699): expressive contour,
+    passing tones, stress syncopation and slurs. PLANNER_MELODY_COT=0 restores
+    the plain Stage 28.8 arch."""
+    return os.environ.get("PLANNER_MELODY_COT", "1") not in ("0", "false", "False")
+
+
+def _chorus_lift_degrees():
+    """Chorus register lift: a third (+2 degrees, default) or an octave (+7)
+    with PLANNER_CHORUS_LIFT=octave."""
+    return 7 if os.environ.get("PLANNER_CHORUS_LIFT", "third").lower() == "octave" else 2
+
+
+def stressed_syllables(line):
+    """Indices of stressed syllables in a lyric line (heuristic).
+
+    Russian words: penultimate syllable for 2+ syllables (the most common
+    stress slot for the lexicon of song lyrics); latin words: first syllable.
+    One-syllable words are stressed only when they are content-length (3+
+    letters), so prepositions/particles stay unaccented.
+    """
+    out, pos = [], 0
+    for word in re.findall(r"[\w'-]+", str(line or "")):
+        n = len(_VOWELS_RE.findall(word))
+        if n == 0:
+            continue
+        if n == 1:
+            if len(word) >= 3:
+                out.append(pos)
+        elif _CYR_RE.search(word):
+            out.append(pos + n - 2)
+        else:
+            out.append(pos)
+        pos += n
+    return out
+
+
+def _cot_contour(n, base, end, peak, steps_up=True):
+    """Expressive arch of n degrees: stepwise climb (passing tones) from base
+    to base+peak at ~60% of the line, then a stepwise descent to `end`.
+    Consecutive degrees never jump more than one scale step except the
+    final cadence, which is approached by step whenever there is room."""
+    n = max(1, int(n))
+    if n == 1:
+        return [end]
+    top = base + peak
+    apex = max(1, int(round((n - 1) * 0.6)))
+    seq = []
+    for i in range(n):
+        if i <= apex:
+            target = base + (top - base) * i / apex
+        else:
+            frac = (i - apex) / max(1, (n - 1 - apex))
+            target = top + (end - top) * frac
+        seq.append(int(round(target)))
+    seq[-1] = end
+    for i in range(1, n):  # smooth: at most one scale step per note
+        if seq[i] - seq[i - 1] > 1:
+            seq[i] = seq[i - 1] + 1
+        elif seq[i - 1] - seq[i] > 1 and i != n - 1:
+            seq[i] = seq[i - 1] - 1
+    # upper neighbour tones break up repeated-note plateaus (no monotone runs)
+    for i in range(1, n - 2):
+        if i % 4 == 1 and seq[i - 1] == seq[i] == seq[i + 1]:
+            seq[i] += 1
+    # approach the cadence by step (passing tones down to the final note)
+    j = n - 2
+    while j >= 0 and abs(seq[j] - seq[j + 1]) > 1:
+        seq[j] = seq[j + 1] + (1 if seq[j] > seq[j + 1] else -1)
+        j -= 1
+    return seq
+
+
+def _note_stress(n_notes, n_syl, stresses):
+    """Map stressed syllable indices onto note indices of the line."""
+    if n_syl <= 0:
+        return set()
+    return {min(n_notes - 1, int(round(s * n_notes / n_syl))) for s in stresses}
+
+
 def build_vocal_score(tag, text, dur_s, bpm, key):
-    """Compose a one-section vocal ABC from the lyrics.
+    """Compose a one-section vocal ABC from the lyrics (Smart Score + Melody-CoT).
 
     key = (tonic, mode) e.g. ("D", "minor") - typically from keydetect of the
     minus. Every lyric line becomes a group of whole bars on the 4/4 grid;
-    syllables map to quarter notes (4/bar) or eighth notes (8/bar); the melody
-    walks the key scale stepwise, chorus sections sit a third higher, and the
-    final line always closes on the tonic.
+    syllables map to quarter notes (4/bar) or eighth notes (8/bar). With
+    Melody-CoT on (default) each line follows an expressive arch with smooth
+    passing tones, stressed syllables are accented (and anticipated by an
+    eighth on the dense grid = syncopation), melismatic line endings are
+    slurred, and chorus sections sit a third (or an octave) above the verse.
+    The final line always closes on the bare tonic.
     """
     tonic = str(key[0]).strip() or "C"
     mode = "minor" if str(key[1]).lower().startswith("m") and not str(key[1]).lower().startswith("maj") else "major"
@@ -222,18 +310,49 @@ def build_vocal_score(tag, text, dur_s, bpm, key):
         n_per_bar = 8
     suffix = "" if n_per_bar == 4 else "/2"
     lift = _section_lift(tag)
+    cot = melody_cot_on()
+    deg_max = _DEG_MAX
+    if cot and lift == 2:
+        lift = _chorus_lift_degrees()
+        deg_max = _DEG_MAX if lift == 2 else lift + 2
     alloc = _alloc_bars(syls, bars)
     out = [f"X:1", "M:4/4", "L:1/4", f"Q:1/4={int(round(max(30.0, bpm)))}",
            f"K:{tonic}{'' if mode == 'major' else 'm'}"]
     for li, (line, nbar) in enumerate(zip(lines, alloc)):
-        end_deg = 0 if li == len(lines) - 1 else lift
-        degs = _line_degrees(nbar * n_per_bar, lift, end_deg)
-        notes = [_abc_note_name(_deg_to_midi(d, tonic_midi, steps)) for d in degs]
+        last_line = li == len(lines) - 1
+        end_deg = 0 if last_line else lift
+        n = nbar * n_per_bar
+        if cot:
+            peak = 3 if lift >= 2 else 2
+            degs = _cot_contour(n, lift, end_deg, peak)
+            degs = [max(0, min(deg_max, d)) for d in degs]
+            if last_line:
+                degs[-1] = 0
+        else:
+            degs = _line_degrees(n, lift, end_deg)
+        prefix = [""] * n
+        close = [""] * n
+        if cot:
+            stressed = _note_stress(n, syls[li], stressed_syllables(line))
+            for i in sorted(stressed):
+                if n_per_bar == 8 and i % 2 == 0 and 0 < i < n - 1 and (i - 1) not in stressed:
+                    degs[i - 1] = degs[i]  # anticipation by an eighth
+                    prefix[i - 1] = _ACCENT
+                elif i < n - 1:
+                    prefix[i] = _ACCENT
+            if n > syls[li] and n >= 4:
+                a, b = n - 3, n - 2  # melisma before the cadence note
+                prefix[a] = "(" + prefix[a]
+                close[b] = ")"
+        notes = [prefix[i] + _abc_note_name(_deg_to_midi(d, tonic_midi, steps)) + suffix + close[i]
+                 for i, d in enumerate(degs)]
+        if last_line:
+            notes[-1] = _abc_note_name(_deg_to_midi(0, tonic_midi, steps)) + suffix
         for b in range(nbar):
             chunk_notes = notes[b * n_per_bar:(b + 1) * n_per_bar]
             while len(chunk_notes) < n_per_bar:
-                chunk_notes.append(chunk_notes[-1] if chunk_notes else _abc_note_name(tonic_midi))
-            out.append("|" + " ".join(n + suffix for n in chunk_notes) + "|")
+                chunk_notes.append(_abc_note_name(tonic_midi) + suffix)
+            out.append("|" + " ".join(chunk_notes) + "|")
     return "\n".join(out) + "\n"
 
 

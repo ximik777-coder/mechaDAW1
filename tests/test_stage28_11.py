@@ -14,6 +14,13 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def _dur_tokens(bar):
+    """Note tokens of a bar with Melody-CoT slurs ( ) and !x! decorations
+    stripped - the grid contract is about durations, not ornaments."""
+    import re
+    return [re.sub(r"!+[^!]*!|[()]", "", n) for n in bar.strip("|").split()]
+
+
 def _read(name):
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(here, name), "r", encoding="utf-8") as f:
@@ -31,7 +38,7 @@ def test_chorus_gets_dense_eighth_grid():
     bars = [ln for ln in abc.splitlines() if ln.startswith("|")]
     assert bars
     for bar in bars:
-        notes = bar.strip("|").split()
+        notes = _dur_tokens(bar)
         assert len(notes) == 8, f"chorus bar must hold 8 eighth notes: {bar}"
         assert all(n.endswith("/2") for n in notes), bar
 
@@ -45,7 +52,7 @@ def test_verse_keeps_quarter_grid():
     bars = [ln for ln in abc.splitlines() if ln.startswith("|")]
     assert bars
     for bar in bars:
-        notes = bar.strip("|").split()
+        notes = _dur_tokens(bar)
         assert len(notes) == 4, f"verse bar must hold 4 quarter notes: {bar}"
         assert all(not n.endswith("/2") for n in notes), bar
 
