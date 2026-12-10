@@ -986,13 +986,19 @@ class MainWindow(QMainWindow):
             self.job_lab.setText("")
             return
         eng = (d.get("engines") or {}).get("engines") or []
-        yue_healthy = bool(eng and eng[0].get("healthy"))
+        yue = eng[0] if eng else {}
+        yue_healthy = bool(yue.get("healthy"))
         if any(j.get("yue_ok") for j in jobs) or yue_healthy:
             self.dot.setStyleSheet("color:#34b37a;")
             self.stat.setText("Онлайн" + self._breather_suffix())
         else:
             self.dot.setStyleSheet("color:#eab308;")
-            self.stat.setText("Студия работает, движок 8087 спит — запусти start_suno.bat")
+            if yue.get("alive"):
+                self.stat.setText("Движок 8087 просыпается: грузит модель (1–3 мин) — смотри консоль лаунчера")
+            elif yue.get("pid"):
+                self.stat.setText("Движок 8087 упал — перезапусти start_suno.bat; причина в logs/yue2_cuda_engine.log")
+            else:
+                self.stat.setText("Студия работает, движок 8087 не запущен — запусти start_suno.bat")
         self.jobs = jobs
         self._update_job_bar()
         sig = tuple((j.get("id"), j.get("title"), j.get("stage")) for j in jobs)
