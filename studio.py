@@ -242,6 +242,12 @@ def _spawn_yue():
     if not cmd or (not cmd[0].startswith(sys.executable) and not os.path.exists(cmd[0])):
         print("[Engine] cannot relaunch: engine executable not found in engine_win/")
         return False
+    lm = _launcher_mod()
+    if lm is not None and hasattr(lm, "wait_vram_free"):
+        try:  # avoid the classic crash on CUDA self-test into a busy GPU
+            lm.wait_vram_free()
+        except Exception:
+            pass
     log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
     os.makedirs(log_dir, exist_ok=True)
     log = open(os.path.join(log_dir, "yue2_cuda_engine.log"), "ab", buffering=0)
@@ -276,6 +282,17 @@ async def engine_restart(reason=""):
         if not supervised and not _spawn_yue():
             return False
         ok = await _wait_engine_health()
+        if not ok and not supervised:
+            # classic VRAM-release race: one more try after the driver frees memory
+            print("[Engine] revive attempt 2: waiting for VRAM to drain...")
+            lm = _launcher_mod()
+            if lm is not None and hasattr(lm, "wait_vram_free"):
+                try:
+                    lm.wait_vram_free()
+                except Exception:
+                    pass
+            if _spawn_yue():
+                ok = await _wait_engine_health()
         print(f"[Engine] restart #{n}: {'OK' if ok else 'FAILED (no health response)'}")
         return ok
 OUTPUT_DIR = os.path.abspath("output")
@@ -1198,8 +1215,12 @@ async def _yue_tokenize_long(session, audio_bytes, part_s=100.0):
             time.perf_counter() - t0, _PROFILE["name"])
 
 def _minus_provider(body):
-    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'."""
-    if body.get("ace_minus") and str(body.get("minus_engine") or "").strip().lower() == "minimax":
+    """Minus engine picker: 'minimax' when explicitly requested, else 'ace'.
+
+    Гибрид-2 (minus from MiniMax) must not require the ACE-Step Гибрид flag:
+    the UI sends minus_engine='minimax' on its own.
+    """
+    if str(body.get("minus_engine") or "").strip().lower() == "minimax":
         return "minimax"
     return "ace"
 
@@ -1554,13 +1575,19 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     window = _binding_window(avail)
                     voc_dur = max(5.0, min(sec_dur - window, avail - window - 2.5))
                 if codes:
-                    sec_lens.append(src_start + window)
                     total_dur = window + voc_dur
+                    # Timeline advance = full chunk span (window + vocal), not
+                    # just the binding window. Advancing by `window` alone made
+                    # the next chunk's binding position drift ~15-17 s behind
+                    # the real glue point per chunk -> binding failed on the
+                    # 5th chunk in run #2 (log 0bea2878).
+                    sec_lens.append(src_start + total_dur)
                     src_end = src_start + window
                 else:
                     sec_lens.append(src_start + voc_dur)
                     total_dur = voc_dur
                     src_end = src_start + voc_dur
+                print(f"[Super] chunk {i + 1} ({tag}): binding {src_start:.1f}-{src_end:.1f}s (codes={'yes' if codes else 'no'}), chunk span {total_dur:.1f}s -> next binding at {sec_lens[-1]:.1f}s")
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
                 vp = {"style": style_i, "lyrics": sec_lyr + ("\n[Fade Out]\n[End]" if i == len(sections) - 1 else ""), "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
@@ -1944,6 +1971,17 @@ async def _run_job(local_id, title, payload):
 @app.post("/api/generate")
 async def generate_song(request: Request):
     body = await request.json()
+
+    # Generation lock: 8 GB VRAM dies on parallel synthesis (double-click =
+    # two concurrent jobs = CUDA OOM). A job still in ACTIVE_JOBS without
+    # failed_at is actually running; failed/dead ones linger only for the UI
+    # and are purged by _purge_dead_jobs.
+    _running = [j for j in ACTIVE_JOBS.values() if not j.get("failed_at")]
+    if _running:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Уже идёт генерация («{_running[0].get('title', '')}») — "
+                    "дождитесь завершения или отмените задачу в списке задач"))
 
     def _num(v, lo, hi, dflt):
         try:

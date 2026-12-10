@@ -133,6 +133,75 @@ def port_listening(port, host="127.0.0.1"):
         s.close()
 
 
+def _vram_used_mib():
+    """Total VRAM currently used (MiB) via nvidia-smi; None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip().splitlines()[0])
+    except Exception:
+        return None
+
+
+def wait_vram_free(max_wait_s=90.0, ceiling_mib=1500):
+    """Wait for the Windows driver to actually release VRAM after a restart.
+
+    A yue-server killed moments ago can leave its VRAM booked for tens of
+    seconds; starting the engine into a still-busy GPU crashes the CUDA
+    self-test silently (the classic 'died at [Load] Self-test' log). Poll
+    nvidia-smi until the GPU is free enough, then return.
+    """
+    if shutil.which("nvidia-smi") is None:
+        return
+    t0 = time.monotonic()
+    first = _vram_used_mib()
+    if first is None or first <= ceiling_mib:
+        return
+    print(f"  [..] VRAM busy ({first} MiB) - waiting for the driver to release it...")
+    while time.monotonic() - t0 < max_wait_s:
+        time.sleep(3.0)
+        used = _vram_used_mib()
+        if used is None or used <= ceiling_mib:
+            print(f"  [OK] VRAM released ({used} MiB) after {int(time.monotonic() - t0)}s")
+            return
+    print(f"  [!!] VRAM still busy ({_vram_used_mib()} MiB) after {int(max_wait_s)}s - trying anyway")
+
+
+def _pidfile_path(spc):
+    return os.path.join(LOG_DIR, f"{spc['name'].replace(' ', '_').lower()}.pid")
+
+
+def _clear_pidfile(spc):
+    """Remove a stale pid file so the UI reports the true engine state."""
+    try:
+        os.remove(_pidfile_path(spc))
+    except OSError:
+        pass
+
+
+def start_engine_resilient(spc, attempts=3):
+    """Start the CUDA engine, tolerating the classic silent crash on the CUDA
+    self-test right after a restart (VRAM not yet released by the driver).
+
+    Up to `attempts` tries; between tries: free the port, clear the stale
+    pidfile and wait for VRAM to drain. Returns (proc, healthy).
+    """
+    hint = "first start loads the model into VRAM (1-3 min) - silence is normal, do not press Ctrl+C"
+    for i in range(1, attempts + 1):
+        if i > 1:
+            print(f"  [..] {spc['name']}: start attempt {i}/{attempts} "
+                  f"(the usual suspect is VRAM not yet released by the driver)")
+        wait_vram_free()
+        proc = start_proc(spc)
+        if wait_health(spc["port"], spc["path"], proc, ENGINE_WAIT_S, spc["name"], hint):
+            return proc, True
+        print(f"  [!!] {spc['name']}: start attempt {i} failed")
+        _free_port(spc["port"])
+        _clear_pidfile(spc)
+    return None, False
+
+
 def wait_health(port, path, proc=None, wait_s=STUDIO_WAIT_S, name="", hint=""):
     """Poll http://127.0.0.1:{port}{path} until 200, deadline, or proc death.
 
@@ -510,21 +579,31 @@ def cmd_run(specs, desktop=False):
                     if spc.get("required"):
                         raise RuntimeError(f"{spc['name']}: port {spc['port']} is stuck - see logs/, try 'python launcher.py --stop'")
                     continue
-            proc = start_proc(spc)
-            procs.append((proc, spc))
-            _ACTIVE_PROCS.append(proc)
-            wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
-            hint = ""
             if spc["port"] == 8087:
-                hint = "first start loads the model into VRAM (1-3 min) - silence is normal, do not press Ctrl+C"
-            elif spc["port"] == 8088:
-                hint = "starting FastAPI backend"
-            if wait_health(spc["port"], spc["path"], proc, wait_s, spc["name"], hint):
+                proc, healthy = start_engine_resilient(spc)
+                if proc is not None:
+                    procs.append((proc, spc))
+                    _ACTIVE_PROCS.append(proc)
+                if not healthy:
+                    raise RuntimeError(
+                        "YuE2 CUDA Engine failed to start 3 times in a row "
+                        "(classic VRAM-release crash on the CUDA self-test).\n"
+                        "     -> Close GPU-heavy apps (browsers with video), wait 30 s, or reboot the PC, "
+                        "then run start_suno.bat again.\n"
+                        "     -> Details: logs/yue2_cuda_engine.log")
                 print(f"  [OK] {spc['name']}: healthy on {spc['port']}")
-            elif spc["required"]:
-                raise RuntimeError(f"{spc['name']} failed to start - see logs/")
             else:
-                print(f"  [--] {spc['name']}: not healthy - continuing without it")
+                proc = start_proc(spc)
+                procs.append((proc, spc))
+                _ACTIVE_PROCS.append(proc)
+                wait_s = STUDIO_WAIT_S if spc["port"] == 8088 else ENGINE_WAIT_S
+                hint = "starting FastAPI backend" if spc["port"] == 8088 else ""
+                if wait_health(spc["port"], spc["path"], proc, wait_s, spc["name"], hint):
+                    print(f"  [OK] {spc['name']}: healthy on {spc['port']}")
+                elif spc["required"]:
+                    raise RuntimeError(f"{spc['name']} failed to start - see logs/")
+                else:
+                    print(f"  [--] {spc['name']}: not healthy - continuing without it")
         desk = None
         if desktop:
             if getattr(sys, "frozen", False):
@@ -560,9 +639,13 @@ def cmd_run(specs, desktop=False):
                         restarts["t"] = now
                     restarts["n"] += 1
                     if restarts["n"] > 10:
+                        _clear_pidfile(spc)
                         raise RuntimeError("yue engine died 10 times in 10 min - giving up (see logs/)")
                     print(f"[..] {spc['name']} exited (code {p.returncode}) - auto-restart #{restarts['n']}")
                     procs.remove((p, spc))
+                    _clear_pidfile(spc)
+                    _free_port(spc["port"])
+                    wait_vram_free()
                     np = start_proc(spc)
                     procs.append((np, spc))
                     _ACTIVE_PROCS.append(np)

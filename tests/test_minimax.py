@@ -58,7 +58,9 @@ class MinusProviderTest(unittest.TestCase):
         self.assertEqual(studio._minus_provider({"ace_minus": True}), "ace")
         self.assertEqual(studio._minus_provider({"ace_minus": True, "minus_engine": "minimax"}), "minimax")
         self.assertEqual(studio._minus_provider({"ace_minus": True, "minus_engine": " MINIMAX "}), "minimax")
-        self.assertEqual(studio._minus_provider({"ace_minus": False, "minus_engine": "minimax"}), "ace")
+        # Этап 28.3 (аудит #3): Гибрид-2 работает без флага ace_minus
+        self.assertEqual(studio._minus_provider({"ace_minus": False, "minus_engine": "minimax"}), "minimax")
+        self.assertEqual(studio._minus_provider({"minus_engine": "minimax"}), "minimax")
 
     def test_mm_base_defaults(self):
         self.assertEqual(studio.MM_BASE, "http://127.0.0.1:8090")

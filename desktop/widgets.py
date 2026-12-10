@@ -197,7 +197,9 @@ class TrackDelegate(QStyledItemDelegate):
     """Spotify-like library row: gradient cover + title + subtitle + heart."""
 
     def paint(self, painter, option, index):
-        meta = index.data(Qt.UserRole) or {}
+        meta = index.data(Qt.UserRole)
+        if not isinstance(meta, dict):
+            meta = {}
         p = painter
         p.save()
         rect = option.rect.adjusted(2, 2, -2, -2)
@@ -423,15 +425,39 @@ class GpuDashboard(QWidget):
         row.addWidget(self.src)
         lay.addLayout(row)
 
+        # engines() probes 4 ports and nvidia-smi (up to 8 s when the engine
+        # is stuck) - poll it in a daemon thread, paint from the cache.
+        import threading
+        self._eng_lock = threading.Lock()
+        self._eng_stop = threading.Event()
+        self._eng_cache = None
+        self._eng_thread = threading.Thread(target=self._poll_engines, daemon=True,
+                                            name="gpu-dashboard")
+        self._eng_thread.start()
         self.t = QTimer(self)
         self.t.timeout.connect(self.refresh)
-        self.t.start(2000)
+        self.t.start(1000)
         self.refresh()
 
+    def closeEvent(self, ev):
+        self._eng_stop.set()
+        self.t.stop()
+        super().closeEvent(ev)
+
+    def _poll_engines(self):
+        while not self._eng_stop.is_set():
+            try:
+                d = self.app.client.engines()
+            except Exception:
+                d = None
+            with self._eng_lock:
+                self._eng_cache = d
+            self._eng_stop.wait(2.0)
+
     def refresh(self):
-        try:
-            d = self.app.client.engines()
-        except Exception:
+        with self._eng_lock:
+            d = self._eng_cache
+        if d is None:
             self.src.setText("Бэкенд не отвечает")
             return
         gpu = d.get("gpu")

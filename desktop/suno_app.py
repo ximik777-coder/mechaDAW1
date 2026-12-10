@@ -37,7 +37,6 @@ try:
 except Exception:
     HAVE_PLAYER = False
 
-ACCENT = "#e06d2b"
 
 
 class ConstructorPanel(QWidget):
@@ -142,14 +141,16 @@ class ConstructorPanel(QWidget):
     def rebuild(self):
         if not self.track:
             return
-        try:
-            r = self.app.client.rebuild(self.track["id"], self.order, self.drop)
-        except StudioError as e:
-            QMessageBox.warning(self, "Конструктор", str(e))
-            return
-        QMessageBox.information(self, "Конструктор",
-                                f"Готово: версия v{r.get('version')} собрана ({r.get('duration')}s)")
-        self.app.refresh()
+
+        def _done(r):
+            QMessageBox.information(self, "Конструктор",
+                                    f"Готово: версия v{r.get('version')} собрана ({r.get('duration')}s)")
+            self.app.refresh()
+
+        self.app.run_bg(lambda: self.app.client.rebuild(self.track["id"], self.order, self.drop),
+                        on_done=_done,
+                        on_error=lambda e: QMessageBox.warning(self, "Конструктор", str(e)),
+                        busy="Конструктор: пересборка трека...", btn=self.apply_btn)
 
 
 class CreatePanel(QWidget):
@@ -310,15 +311,17 @@ class CreatePanel(QWidget):
         topic, ok = QInputDialog.getText(self, "AI-текст (Ollama)", "Опиши тему песни:")
         if not ok or not topic:
             return
-        try:
-            d = self.app.client.ai_lyrics(topic, self.style.text())
-        except StudioError as e:
-            QMessageBox.warning(self, "AI", str(e))
-            return
-        if d.get("lyrics"):
-            self.lyrics.setPlainText(d["lyrics"])
-        else:
-            QMessageBox.warning(self, "AI", d.get("error", "Ollama не ответила"))
+
+        def _done(d):
+            if d.get("lyrics"):
+                self.lyrics.setPlainText(d["lyrics"])
+            else:
+                QMessageBox.warning(self, "AI", d.get("error", "Ollama не ответила"))
+
+        self.app.run_bg(lambda: self.app.client.ai_lyrics(topic, self.style.text()),
+                        on_done=_done,
+                        on_error=lambda e: QMessageBox.warning(self, "AI", str(e)),
+                        busy="AI-текст: ждём Ollama (до 30 с)...")
 
 
 class RepairDialog(QDialog):
@@ -616,6 +619,9 @@ class EffectsPanel(QWidget):
         lay.addWidget(hint)
 
     def load_spectrum(self, track_id):
+        if getattr(self, "_spec_track", None) == track_id and self.spec.bands:
+            return  # already loaded for this track
+        self._spec_track = track_id
         # Background load: a synchronous spectrum() request used to freeze
         # the UI thread on every track selection (backend can be busy
         # polling engine health for several seconds).
@@ -906,6 +912,9 @@ class MainWindow(QMainWindow):
         self.t_ui.start(1000)
 
     def closeEvent(self, ev):
+        poll = getattr(self, "_poll", None)
+        if poll is not None:
+            poll.stop()
         st = QSettings("SunoLocal", "Studio")
         st.setValue("hub/geometry", self.saveGeometry())
         pool = getattr(self, "_bg_pool", None)
@@ -942,7 +951,7 @@ class MainWindow(QMainWindow):
                 return
             if btn is not None:
                 btn.setEnabled(True)
-            self.stat.setText("Готово")
+            self.refresh()  # restore the real engine status instead of 'Готово'
             err = fut.exception()
             if err is not None:
                 if on_error:
@@ -1023,6 +1032,7 @@ class MainWindow(QMainWindow):
         if lsig != getattr(self, "_last_tracks_sig", None):
             self._last_tracks_sig = lsig
             self.tracks = tracks
+            scroll_pos = self.tracks_list.verticalScrollBar().value()
             self.tracks_list.blockSignals(True)
             self.tracks_list.clear()
             for t in tracks:
@@ -1036,6 +1046,7 @@ class MainWindow(QMainWindow):
                 if t["id"] == sel:
                     it.setSelected(True)
             self.tracks_list.blockSignals(False)
+            self.tracks_list.verticalScrollBar().setValue(scroll_pos)
         if sel and not any(t["id"] == sel for t in tracks):
             self.selected_id = None
 
@@ -1068,22 +1079,23 @@ class MainWindow(QMainWindow):
         if not p["lyrics"] and not p["instrumental"] and not p["abc"]:
             QMessageBox.information(self, "Create", "Введи текст песни (или поставь Instrumental)")
             return
-        self.create_panel.title.setText("")
         # Background submit: a synchronous generate() call used to freeze the
-        # UI thread while the backend planned the job.
+        # UI thread while the backend planned the job. The title is cleared
+        # only after the backend accepts the job, so an error never eats it.
+        def _gen_done(_r):
+            self.create_panel.title.setText("")
+            self.kick_refresh()
+
         self.run_bg(lambda: self.client.generate(p),
-                    on_done=lambda _r: None,
+                    on_done=_gen_done,
                     on_error=lambda e: QMessageBox.warning(self, "Create", str(e)),
                     busy="Отправляю задачу в студию...")
-        self.kick_refresh()
 
     def cancel_job(self, it):
         row = self.jobs_list.row(it)
         if 0 <= row < len(self.jobs):
-            try:
-                self.client.cancel(self.jobs[row]["id"])
-            except Exception:
-                pass
+            jid = self.jobs[row]["id"]
+            self.run_bg(lambda: self.client.cancel(jid), on_error=lambda _e: None)
             self.kick_refresh()
 
     def change_maxseq(self):
@@ -1167,7 +1179,9 @@ class MainWindow(QMainWindow):
         items = self.tracks_list.selectedItems()
         if not items:
             return
-        tid = items[0].data(Qt.UserRole)
+        raw = items[0].data(Qt.UserRole)
+        # refresh() stores a meta dict in UserRole (older builds stored the id)
+        tid = raw.get("id") if isinstance(raw, dict) else raw
         if tid == self.selected_id:
             return
         self.selected_id = tid
@@ -1217,7 +1231,6 @@ class MainWindow(QMainWindow):
 
         self.run_bg(lambda: self.client.timeline(tid),
                     on_done=_timeline_done, on_error=_timeline_err)
-        self.eff.load_spectrum(tid)
 
     def _track(self):
         return next((x for x in self.tracks if x["id"] == self.selected_id), None)
@@ -1332,45 +1345,45 @@ class MainWindow(QMainWindow):
                     busy="Собираю папку проекта...")
 
     def open_envcheck(self):
-        try:
-            d = self.client.envcheck()
-        except Exception as e:
-            QMessageBox.warning(self, "🩺 Диагностика", f"Бэкенд не отвечает: {e}")
-            return
-        icon = {"ok": "✅", "warn": "⚠️", "fail": "❌", "skip": "➖"}
-        parts = []
-        for c in d.get("checks") or []:
-            parts.append(f"{icon.get(c.get('status'), '?')} {c.get('name', '?')}: {c.get('detail', '')}")
-            if c.get("fix"):
-                parts.append(f"     → {c['fix']}")
-        head = "🟢 Окружение в порядке" if d.get("ok") else "🔴 Есть проблемы — чини ❌ строки"
-        QMessageBox.information(self, "🩺 Диагностика окружения", head + "\n\n" + "\n".join(parts))
+        def _done(d):
+            icon = {"ok": "✅", "warn": "⚠️", "fail": "❌", "skip": "➖"}
+            parts = []
+            for c in d.get("checks") or []:
+                parts.append(f"{icon.get(c.get('status'), '?')} {c.get('name', '?')}: {c.get('detail', '')}")
+                if c.get("fix"):
+                    parts.append(f"     → {c['fix']}")
+            head = "🟢 Окружение в порядке" if d.get("ok") else "🔴 Есть проблемы — чини ❌ строки"
+            QMessageBox.information(self, "🩺 Диагностика окружения", head + "\n\n" + "\n".join(parts))
+
+        self.run_bg(lambda: self.client.envcheck(), on_done=_done,
+                    on_error=lambda e: QMessageBox.warning(self, "🩺 Диагностика", f"Бэкенд не отвечает: {e}"),
+                    busy="Диагностика окружения...")
 
     def open_benchmark(self):
-        try:
-            d = self.client.benchmark()
-        except Exception as e:
-            QMessageBox.warning(self, "📊 Бенчмарк", f"Бэкенд не отвечает: {e}")
-            return
-        lines = []
-        vp = d.get("vram_peak") or {}
-        if vp.get("peak_mi"):
-            lines.append(f"Пик VRAM: {vp['peak_mi']:.0f} MiB")
-        for kind, a in (d.get("ops") or {}).items():
-            lines.append(f"{kind}: {a['count']}x, avg {a['avg_s']}s, max {a['max_s']}s, всего {a['total_s']}s")
-        for prof, a in (d.get("by_profile") or {}).items():
-            lines.append(f"  профиль {prof}: {a['count']}x, avg {a['avg_s']}s")
-        qc = d.get("qc") or {}
-        rr = qc.get("ref_rate")
-        lines.append(f"Треки: {qc.get('tracks', 0)}, куски: {qc.get('chunks', 0)}, "
-                     f"привязок: {qc.get('bound', 0)}, fallback: {qc.get('fallbacks', 0)}"
-                     + (f" (ref-rate {rr:.0%})" if rr is not None else ""))
-        lines.append(f"Повторов: {qc.get('retries', 0)}, стуттеров: {qc.get('stutters', 0)}, "
-                     f"аудио всего: {qc.get('audio_s', 0)}s")
-        if d.get("saved"):
-            lines.append(f"\nОтчёт: {d['saved']}")
-        QMessageBox.information(self, "📊 Бенчмарк",
-                                "\n".join(lines) if lines else "Пока нет данных — сгенерируй хоть один трек.")
+        def _done(d):
+            lines = []
+            vp = d.get("vram_peak") or {}
+            if vp.get("peak_mi"):
+                lines.append(f"Пик VRAM: {vp['peak_mi']:.0f} MiB")
+            for kind, a in (d.get("ops") or {}).items():
+                lines.append(f"{kind}: {a['count']}x, avg {a['avg_s']}s, max {a['max_s']}s, всего {a['total_s']}s")
+            for prof, a in (d.get("by_profile") or {}).items():
+                lines.append(f"  профиль {prof}: {a['count']}x, avg {a['avg_s']}s")
+            qc = d.get("qc") or {}
+            rr = qc.get("ref_rate")
+            lines.append(f"Треки: {qc.get('tracks', 0)}, куски: {qc.get('chunks', 0)}, "
+                         f"привязок: {qc.get('bound', 0)}, fallback: {qc.get('fallbacks', 0)}"
+                         + (f" (ref-rate {rr:.0%})" if rr is not None else ""))
+            lines.append(f"Повторов: {qc.get('retries', 0)}, стуттеров: {qc.get('stutters', 0)}, "
+                         f"аудио всего: {qc.get('audio_s', 0)}s")
+            if d.get("saved"):
+                lines.append(f"\nОтчёт: {d['saved']}")
+            QMessageBox.information(self, "\U0001f4ca Бенчмарк",
+                                    "\n".join(lines) if lines else "Пока нет данных — сгенерируй хотя бы один трек.")
+
+        self.run_bg(lambda: self.client.benchmark(), on_done=_done,
+                    on_error=lambda e: QMessageBox.warning(self, "\U0001f4ca Бенчмарк", f"Бэкенд не отвечает: {e}"),
+                    busy="Собираю бенчмарк...")
 
     def open_ab(self):
         t = self._track()
@@ -1421,7 +1434,11 @@ class MainWindow(QMainWindow):
         t = self._track()
         if not t:
             return
-        q = (t.get("qc") or [])[self.i_qc.row(it)]
+        qc = t.get("qc") or []
+        row = self.i_qc.row(it)
+        if not (0 <= row < len(qc)):
+            return  # empty area or stale index - nothing to repaint
+        q = qc[row]
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Repaint куска {q['chunk']} — редактор")
         lay = QVBoxLayout(dlg)
@@ -1435,6 +1452,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(lyr_edit)
         lay.addWidget(QLabel("Партитура ABC куска (пусто = как сохранена):"))
         abc_edit = QPlainTextEdit()
+        abc_edit.setPlainText(str(q.get("abc") or t.get("abc") or ""))
         abc_edit.setPlaceholderText("X:1\nM:4/4\nQ:1/4=128\nK:Am\n...")
         abc_edit.setMinimumHeight(90)
         lay.addWidget(abc_edit)
@@ -1531,11 +1549,7 @@ def main():
     if icon_path:
         from PySide6.QtGui import QIcon
         app.setWindowIcon(QIcon(icon_path))
-    win = MainWindow()
-    st = QSettings("SunoLocal", "Studio")
-    geo = st.value("hub/geometry")
-    if geo is not None:
-        win.restoreGeometry(geo)
+    win = MainWindow()  # geometry is restored inside MainWindow.__init__
     win.show()
     return app.exec()
 

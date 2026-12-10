@@ -36,7 +36,8 @@ class SectionTimelineWidget(QWidget):
                         "правый клик = меню куска • Ctrl+колесо = зум")
         self._refresh = QTimer(self)
         self._refresh.timeout.connect(self.update)
-        self._refresh.start(16)  # 60 FPS playhead repaint
+        self._refresh.start(33)  # ~30 FPS playhead repaint (was 60)
+
 
     def set_chunks(self, chunks, bpm=None):
         self.chunks = [dict(c) for c in (chunks or [])]
@@ -168,13 +169,26 @@ class SectionTimelineWidget(QWidget):
                 return c
         return None
 
+    def hideEvent(self, ev):
+        self._refresh.stop()
+        super().hideEvent(ev)
+
+    def showEvent(self, ev):
+        self._refresh.start(33)
+        super().showEvent(ev)
+
+    def _max_scroll(self):
+        """Rightmost scroll offset: content width minus the visible area."""
+        total = sum(float(c.get("dur") or 0) for c in (self.chunks or []))
+        return max(0, int(58 + total * 8 * self.zoom - self.width()) + 60)
+
     def wheelEvent(self, ev):
         if ev.modifiers() & Qt.ControlModifier:
             self.zoom = _clamp(self.zoom * (1.15 if ev.angleDelta().y() > 0 else 1 / 1.15), 0.25, 8.0)
             anchor = self._time_from_x(ev.position().x())
-            self.scroll_px = max(0, anchor * 8 * self.zoom - (ev.position().x() - 58))
+            self.scroll_px = _clamp(anchor * 8 * self.zoom - (ev.position().x() - 58), 0, self._max_scroll())
         else:
-            self.scroll_px = max(0, self.scroll_px - ev.angleDelta().y() * 0.5)
+            self.scroll_px = _clamp(self.scroll_px - ev.angleDelta().y() * 0.5, 0, self._max_scroll())
         self._cache_key = None
         self.update()
 
