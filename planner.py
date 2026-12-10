@@ -113,6 +113,10 @@ _PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 _MAJOR_STEPS = (0, 2, 4, 5, 7, 9, 11)
 _MINOR_STEPS = (0, 2, 3, 5, 7, 8, 10)
 _LIFT_UP_RE = re.compile(r"chorus|припев|рефрен|hook|финал|finale|outro", re.I)
+# Sections that get the densified syllable grid (eighth notes even when a
+# quarter grid would fit). Choruses/hooks only - outro keeps its recitative
+# pacing and verses keep their quarter-note arch (the experiment #7 shape).
+_DENSE_RE = re.compile(r"chorus|припев|рефрен|hook", re.I)
 _LIFT_MID_RE = re.compile(r"bridge|бридж|pre|пред|инструмент|instrumental", re.I)
 _DEG_MIN, _DEG_MAX = -1, 6
 # Gentle arch within a third of the line's base degree - the exact shape of
@@ -206,6 +210,16 @@ def build_vocal_score(tag, text, dur_s, bpm, key):
     bar = bar_seconds(bpm)
     bars = max(2, int(round(max(float(dur_s), 1.0) / max(0.5, bar))))
     n_per_bar = 4 if sum(syls) <= 4 * bars else 8
+    # Run #8 (chorus chunks 4/7, qc dur 30.5 s): a quarter grid sang all 4
+    # lines in ~16 s and left ~14 s of silent slack - the model filled it with
+    # english house ad-libs ("Hey yeah yeah baby") and a looped truncated
+    # chorus. Densify chorus/hook sections to the eighth grid even when a
+    # quarter grid would fit: more phonetic anchors per second, no silent
+    # slack for hallucinated fills. Kill-switch: PLANNER_DENSE_CHORUS=0.
+    if (n_per_bar == 4 and sum(syls) <= 8 * bars
+            and os.environ.get("PLANNER_DENSE_CHORUS", "1") != "0"
+            and _DENSE_RE.search(str(tag or ""))):
+        n_per_bar = 8
     suffix = "" if n_per_bar == 4 else "/2"
     lift = _section_lift(tag)
     alloc = _alloc_bars(syls, bars)
