@@ -57,6 +57,16 @@ def _chunk_cap():
 def _breather_every():
     return int(_profile()["breather_every"])
 
+def _super_chunk_abc() -> bool:
+    """Per-chunk score anchor (SUPER_CHUNK_ABC, default on): transcribe each
+    self-generated minus to ABC (SheetSage2) and anchor the vocal via the
+    score - the mechanism of the abc/cover path that provably sings.
+    '0' falls back to source_tokens binding: the engine ACCEPTS the payload,
+    but the model clones the song opening instead of singing the lyrics
+    (run #4 log d83a3ae4: 16/16 ref True, zero verses, every chunk a fresh
+    'song start')."""
+    return os.environ.get("SUPER_CHUNK_ABC", "1") not in ("0", "false", "False")
+
 def _logs_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
@@ -1554,7 +1564,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 qc_why = "ok"
                 sec_lyr = f"[{tag}]\n{text}"
                 sec_dur = sec_durs[i]
-                inst, codes = None, ""
+                inst, codes, chunk_abc = None, "", ""
                 t0 = time.perf_counter()
                 style_i = _style_with_key(style, minus_key) if minus_key else style
                 if ext_codes:
@@ -1587,14 +1597,29 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     cap_inst = inst_dur_dbg - 2.5 if inst_dur_dbg > 0 else sec_dur
                     voc_dur = max(10.0, min(sec_dur, cap_inst))
                     print(f"[Super] chunk {i + 1} ({tag}): inst={inst_dur_dbg:.1f}s sec={sec_dur:.1f}s voc_dur={voc_dur:.1f}s")
-                    ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
-                    codes = await _yue_tokenize(session, inst)
-                    if codes:
-                        n_codes = len([x for x in codes.split(",") if x.strip()])
-                        voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
-                        print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
+                    chunk_abc = ""
+                    if _super_chunk_abc():
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): разбор нот минуса (SheetSage2)"
+                        try:
+                            chunk_abc = await _yue_transcribe(session, inst)
+                        except Exception as e:
+                            print(f"[Super] chunk {i + 1}: transcribe failed ({e}) - token binding fallback")
+                    if chunk_abc and minus_key:
+                        try:
+                            chunk_abc, _kch = _keydetect.abc_ensure_key(chunk_abc, (minus_key["tonic"], minus_key["mode"]))
+                        except Exception:
+                            pass
+                    if chunk_abc:
+                        print(f"[Super] chunk {i + 1} ({tag}): score anchor ready ({len(chunk_abc.splitlines())} lines) - vocal via score (the mechanism that provably sings)")
                     else:
-                        print(f"[!!] chunk {i + 1} ({tag}): binding OFF - no source codes, vocal will float (genre may drift)")
+                        ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): токенизация"
+                        codes = await _yue_tokenize(session, inst)
+                        if codes:
+                            n_codes = len([x for x in codes.split(",") if x.strip()])
+                            voc_dur = max(10.0, min(voc_dur, n_codes / 25.0 - 2.5))
+                            print(f"[Super] chunk {i + 1} ({tag}): codes={n_codes} voc_dur={voc_dur:.1f}s")
+                        else:
+                            print(f"[!!] chunk {i + 1} ({tag}): binding OFF - no source codes, vocal will float (genre may drift)")
                 src_start = sec_lens[-1]
                 if inst is not None:
                     window = _binding_window(inst_dur_dbg if inst_dur_dbg > 0 else sec_dur)
@@ -1635,15 +1660,27 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
-                if codes:
+                qc_anchor = "none"
+                if chunk_abc:
+                    # The mechanism that provably sings (abc/cover path): the
+                    # engine follows the transcribed score WITH the lyrics.
+                    # source_tokens binding is accepted by the engine but the
+                    # model clones the song opening instead of singing
+                    # (run #4: 16/16 bound, zero verses).
+                    vp["abc"] = chunk_abc
+                    vp["duration"] = round(sec_dur + 2.5, 2)
+                    qc_anchor = "score"
+                elif codes:
                     vp.update({"source_tokens": codes, "source_start": bind_start, "source_end": src_end})
+                    qc_anchor = "tokens"
                 try:
                     voc = await _yue_synth(session, vp)
                 except RuntimeError as e:
-                    if not codes:
+                    if not (codes or chunk_abc):
                         raise
-                    n_codes_dbg = len([x for x in codes.split(",") if x.strip()])
-                    print(f"[Super] chunk {i + 1}: vocal with binding failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; breather 5s, second chance with binding")
+                    n_codes_dbg = len([x for x in codes.split(",") if x.strip()]) if codes else 0
+                    anch_dbg = "score" if chunk_abc else "tokens"
+                    print(f"[Super] chunk {i + 1}: vocal with {anch_dbg} anchor failed ({e}); codes={n_codes_dbg}, voc_dur={voc_dur:.1f}s; breather 5s, second chance with anchor")
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): второй шанс привязки"
                     await _vram_guard("binding second chance")
                     await asyncio.sleep(5.0)
@@ -1669,17 +1706,20 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                             except RuntimeError as e3:
                                 print(f"[Super] chunk {i + 1}: binding failed after restart ({e3}) - fallback without tokens")
                         if not qc_why.startswith("binding"):
-                            print(f"[Super] chunk {i + 1}: falling back to vocal without source tokens")
+                            print(f"[Super] chunk {i + 1}: falling back to vocal without anchor")
                             ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал без привязки"
                             vp2 = dict(vp)
                             vp2.pop("source_tokens", None)
                             vp2.pop("source_start", None)
                             vp2.pop("source_end", None)
+                            vp2.pop("abc", None)
                             vp2["duration"] = sec_dur
                             vp2["cot"] = "full"
                             voc = await _yue_synth(session, vp2)
                             vp = vp2
                             codes = ""
+                            chunk_abc = ""
+                            qc_anchor = "none"
                             qc_why = "fallback: binding failed 3x"
                 if local_id not in ACTIVE_JOBS:
                     return
@@ -1699,7 +1739,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     data, sr = _fit_sample_rate(data, sr, sr_ref)
                 data = trim_parasitic_tail(data, sr)
                 n_seams = 0  # real seams handled by glue_chunks crossfade at boundaries
-                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(codes), "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)})
+                qc.append({"chunk": i + 1, "tag": tag, "seams": n_seams, "ref": bool(chunk_abc or codes), "anchor": qc_anchor, "retry": retried, "why": qc_why, "lyr": vp.get("lyrics", ""), "dur": vp.get("duration", 30.0), "gen_s": round(time.perf_counter() - t0, 1)})
                 chunks.append(data.astype(np.float32))
                 _breather_bump()
             if not chunks:
