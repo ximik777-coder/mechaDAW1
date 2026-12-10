@@ -97,3 +97,138 @@ def plan_durations(sections, style, abc="", floor=25.0, cap=90.0,
                              cap=cap, first_base=first_base, base=base,
                              followed_by=(i < len(sections) - 1))
             for i, (tag, text) in enumerate(sections)]
+
+
+# ---------------------------------------------------------------------------
+# Smart Score ("Умный партитурист"): vocal ABC generated from the lyrics
+# themselves. Experiment #7 proved the model SINGS when the abc field holds a
+# vocal melody (baritone range, quarter notes, K: header) - and PLAYS instead
+# when it holds a transcription of an instrumental minus (run #6). So we stop
+# transcribing the minus and compose the vocal line ourselves: syllables ->
+# bar-grid rhythm -> stepwise melody from the detected key scale, chorus
+# lifted by a third, verses anchored to the tonic.
+# ---------------------------------------------------------------------------
+
+_PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_MAJOR_STEPS = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_STEPS = (0, 2, 3, 5, 7, 8, 10)
+_LIFT_UP_RE = re.compile(r"chorus|припев|рефрен|hook|финал|finale|outro", re.I)
+_LIFT_MID_RE = re.compile(r"bridge|бридж|pre|пред|инструмент|instrumental", re.I)
+_DEG_MIN, _DEG_MAX = -1, 6
+# Gentle arch within a third of the line's base degree - the exact shape of
+# the hand-written ABC from experiment #7 that made the model sing.
+_LINE_PATTERN = (0, 1, 2, 1, 0, 1, 2, 1)
+
+
+def _abc_note_name(midi):
+    """MIDI number -> ABC note name (C = middle C / midi 60)."""
+    pc = _PITCH_NAMES[midi % 12]
+    if midi >= 72:
+        name = pc[0].lower() + pc[1:]
+        name += "'" * ((midi - 72) // 12)
+    elif midi >= 60:
+        name = pc
+    else:
+        name = pc + "," * (1 + (59 - midi) // 12)
+    return name
+
+
+def _tonic_midi(key):
+    """Tonic pitch class placed in the baritone register (center ~A3 / midi 57)."""
+    tonic = str(key[0]).strip()
+    pc = _PITCH_NAMES.index(tonic) if tonic in _PITCH_NAMES else 9
+    return 57 + ((pc - 9) % 12)
+
+
+def _section_lift(tag):
+    """Register lift per section type: chorus +2 (a third), bridge +1, verse 0."""
+    tag = str(tag or "")
+    if _LIFT_UP_RE.search(tag):
+        return 2
+    if _LIFT_MID_RE.search(tag):
+        return 1
+    return 0
+
+
+def _line_degrees(n, start, end):
+    """Stepwise arch contour of n scale degrees from start to end.
+
+    The line rises at most a third above its base and returns - the same
+    quarter-note arch as the hand-written score of experiment #7 (f0 224 Hz,
+    model followed the Dm scale note for note).
+    """
+    n = max(1, int(n))
+    seq = [start + _LINE_PATTERN[i % len(_LINE_PATTERN)] for i in range(n)]
+    seq[-1] = end
+    return [max(_DEG_MIN, min(_DEG_MAX, d)) for d in seq]
+
+
+def _deg_to_midi(deg, tonic_midi, steps):
+    octave, idx = divmod(int(deg), 7)
+    return tonic_midi + 12 * octave + steps[idx]
+
+
+def _alloc_bars(syls, bars):
+    """Distribute `bars` across lines proportionally to their syllable counts."""
+    total = sum(syls) or 1
+    alloc = [max(1, int(round(bars * s / total))) for s in syls]
+    diff = bars - sum(alloc)
+    i = 0
+    while diff != 0 and alloc:
+        j = i % len(alloc)
+        if diff > 0:
+            alloc[j] += 1
+            diff -= 1
+        elif alloc[j] > 1:
+            alloc[j] -= 1
+            diff += 1
+        i += 1
+    return alloc
+
+
+def build_vocal_score(tag, text, dur_s, bpm, key):
+    """Compose a one-section vocal ABC from the lyrics.
+
+    key = (tonic, mode) e.g. ("D", "minor") - typically from keydetect of the
+    minus. Every lyric line becomes a group of whole bars on the 4/4 grid;
+    syllables map to quarter notes (4/bar) or eighth notes (8/bar); the melody
+    walks the key scale stepwise, chorus sections sit a third higher, and the
+    final line always closes on the tonic.
+    """
+    tonic = str(key[0]).strip() or "C"
+    mode = "minor" if str(key[1]).lower().startswith("m") and not str(key[1]).lower().startswith("maj") else "major"
+    steps = _MINOR_STEPS if mode == "minor" else _MAJOR_STEPS
+    tonic_midi = _tonic_midi(key)
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    syls = [max(1, count_syllables(ln)) for ln in lines]
+    bar = bar_seconds(bpm)
+    bars = max(2, int(round(max(float(dur_s), 1.0) / max(0.5, bar))))
+    n_per_bar = 4 if sum(syls) <= 4 * bars else 8
+    suffix = "" if n_per_bar == 4 else "/2"
+    lift = _section_lift(tag)
+    alloc = _alloc_bars(syls, bars)
+    out = [f"X:1", "M:4/4", "L:1/4", f"Q:1/4={int(round(max(30.0, bpm)))}",
+           f"K:{tonic}{'' if mode == 'major' else 'm'}"]
+    for li, (line, nbar) in enumerate(zip(lines, alloc)):
+        end_deg = 0 if li == len(lines) - 1 else lift
+        degs = _line_degrees(nbar * n_per_bar, lift, end_deg)
+        notes = [_abc_note_name(_deg_to_midi(d, tonic_midi, steps)) for d in degs]
+        for b in range(nbar):
+            chunk_notes = notes[b * n_per_bar:(b + 1) * n_per_bar]
+            while len(chunk_notes) < n_per_bar:
+                chunk_notes.append(chunk_notes[-1] if chunk_notes else _abc_note_name(tonic_midi))
+            out.append("|" + " ".join(n + suffix for n in chunk_notes) + "|")
+    return "\n".join(out) + "\n"
+
+
+def smart_scores(sections, sec_durs, bpm, key):
+    """Vocal ABC for every (tag, text) section of a song (Smart Score)."""
+    out = list()
+    for (tag, text), dur in zip(sections, sec_durs):
+        try:
+            out.append(build_vocal_score(tag, text, dur, bpm, key))
+        except Exception:
+            out.append("")
+    return out

@@ -77,7 +77,7 @@ def test_qc_anchor_field():
     src = _read("studio.py")
     assert '"anchor": qc_anchor' in src
     assert '"ref": bool(chunk_abc or codes)' in src
-    assert 'qc_anchor = "score"' in src
+    assert 'qc_anchor = "score-vocal" if smart_used else "score"' in src
     assert 'qc_anchor = "tokens"' in src
     assert 'qc_anchor = "none"' in src
 

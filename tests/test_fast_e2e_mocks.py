@@ -54,7 +54,7 @@ def _wav(sr=44100, dur=3.0, ch=1, amp=0.4):
 
 
 class _Fake:
-    """Instant fake engine cluster (yue2 8087 / ace 8089 / minimax 8090)."""
+    """Instant fake engine cluster (yue2 8087 / ace 8089)."""
 
     def __init__(self):
         self.calls = []
@@ -116,7 +116,6 @@ class _MockCase(unittest.TestCase):
         setp("_yue_tokenize_long", self.fk.tokenize)
         setp("_yue_transcribe", self.fk.transcribe)
         setp("_ace_minus", self.fk.ace_minus)
-        setp("_mm_minus", self.fk.ace_minus)
 
         async def _restart(reason=""):
             self.fk.restarts += 1

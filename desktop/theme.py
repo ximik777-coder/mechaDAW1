@@ -1,8 +1,8 @@
-"""Warm Kenny Pro theme.
+"""Ночной горизонт theme (Night Horizon).
 
-Graphite + amber palette styled after the PRO STUDIO PACK mockups:
-graphite panels, amber primary accent, emerald OK states, coral danger.
-Applied once from suno_app.main() via apply_theme().
+Skin-first QSS redesign agreed for the MechaDAW look: deep graphite layers
+(#141414 / #1c1c1c / #232323), amber primary accent (#f59e0b), emerald OK
+states (#34b37a). Applied once from suno_app.main() via apply_theme().
 
 Pure-python helpers live here too (no Qt imports) so tests run headless.
 """
@@ -10,18 +10,18 @@ Pure-python helpers live here too (no Qt imports) so tests run headless.
 import colorsys
 import hashlib
 
-BG = "#121417"
-BG_ALT = "#171A1F"
-PANEL = "#1D2127"
-FIELD = "#14171C"
-LINE = "#2A2F38"
-TEXT = "#DCE1E8"
-MUTED = "#848D9A"
-ACCENT = "#E06D2B"
-ORANGE_HI = "#F28444"
-EMERALD = "#34B37A"
-EMERALD_HI = "#4CC990"
-DANGER = "#D94854"
+BG = "#141414"
+BG_ALT = "#1c1c1c"
+PANEL = "#232323"
+FIELD = "#191919"
+LINE = "#2e2e2e"
+TEXT = "#E6E1D8"
+MUTED = "#8F8A80"
+ACCENT = "#f59e0b"
+ORANGE_HI = "#fbbf24"
+EMERALD = "#34b37a"
+EMERALD_HI = "#4cd697"
+DANGER = "#e05252"
 VIOLET = "#8B78C6"
 
 CLIP_COLORS = [EMERALD, "#5D9BD3", "#9B78C8", ACCENT, "#C6A15B", "#58A6A0"]
@@ -73,7 +73,7 @@ QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {{
 QLineEdit:focus, QPlainTextEdit:focus {{ border:1px solid {ORANGE_HI}; }}
 QComboBox::drop-down {{ border:0; width:22px; }}
 QComboBox QAbstractItemView {{
-    background:{FIELD}; border:1px solid {LINE}; selection-background-color:#49301f;
+    background:{FIELD}; border:1px solid {LINE}; selection-background-color:#3d2e10;
 }}
 QListWidget, QTableWidget {{
     background:{FIELD}; border:1px solid {LINE}; border-radius:7px;
@@ -83,8 +83,8 @@ QListWidget::item {{
     padding:8px 10px; border-radius:5px; border-bottom:1px solid {LINE};
     border-left:3px solid transparent;
 }}
-QListWidget::item:selected {{ background:#34271f; color:{TEXT}; border-left:3px solid {ACCENT}; }}
-QListWidget::item:hover {{ background:#232830; }}
+QListWidget::item:selected {{ background:#332714; color:{TEXT}; border-left:3px solid {ACCENT}; }}
+QListWidget::item:hover {{ background:#2a2a2a; }}
 QTabWidget::pane {{ border:1px solid {LINE}; border-radius:7px; background:{BG}; top:-1px; }}
 QTabBar::tab {{
     background:{PANEL}; color:{MUTED}; padding:8px 18px; margin-right:3px;
@@ -101,12 +101,12 @@ QHeaderView::section {{
     padding:7px; font-weight:600;
 }}
 QPushButton {{
-    background:#252A31; border:1px solid {LINE}; border-radius:6px;
+    background:#262626; border:1px solid {LINE}; border-radius:6px;
     padding:7px 11px; color:{TEXT};
 }}
 QPushButton:hover {{ border-color:{ORANGE_HI}; }}
-QPushButton:pressed {{ background:#30353d; }}
-QPushButton:disabled {{ color:#555e69; border-color:{LINE}; }}
+QPushButton:pressed {{ background:#333333; }}
+QPushButton:disabled {{ color:#5a5a5a; border-color:{LINE}; }}
 QPushButton#primary {{
     background:{ACCENT}; color:#fff; font-weight:700; border:0; padding:9px 14px;
 }}
@@ -136,14 +136,14 @@ QProgressBar {{
 QProgressBar::chunk {{ background:{EMERALD}; border-radius:4px; }}
 QMenu {{ background:{PANEL}; color:{TEXT}; border:1px solid {LINE}; padding:4px; }}
 QMenu::item {{ padding:6px 24px 6px 18px; border-radius:4px; }}
-QMenu::item:selected {{ background:#3a2a20; color:{ORANGE_HI}; }}
+QMenu::item:selected {{ background:#3d2e10; color:{ORANGE_HI}; }}
 QToolTip {{ background:{FIELD}; color:{TEXT}; border:1px solid {LINE}; padding:5px; }}
 QScrollBar:vertical {{ background:transparent; width:9px; margin:2px; }}
-QScrollBar::handle:vertical {{ background:#3a414b; border-radius:4px; min-height:24px; }}
-QScrollBar::handle:vertical:hover {{ background:#515b68; }}
+QScrollBar::handle:vertical {{ background:#3a3a3a; border-radius:4px; min-height:24px; }}
+QScrollBar::handle:vertical:hover {{ background:#555555; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height:0; width:0; }}
 QScrollBar:horizontal {{ background:transparent; height:9px; margin:2px; }}
-QScrollBar::handle:horizontal {{ background:#3a414b; border-radius:4px; min-width:24px; }}
+QScrollBar::handle:horizontal {{ background:#3a3a3a; border-radius:4px; min-width:24px; }}
 """
 
 

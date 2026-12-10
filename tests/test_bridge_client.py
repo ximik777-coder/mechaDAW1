@@ -49,11 +49,3 @@ def test_client_returns_dest_for_download(tmp_path):
     import inspect
     sig = inspect.signature(bridge.StudioClient.download)
     assert list(sig.parameters) == ["self", "url", "dest"]
-
-
-def test_minus_provider_minimax_alone():
-    # баг #3: Гибрид-2 (minus_engine='minimax') без флага ace_minus
-    import studio  # noqa: E402
-    assert studio._minus_provider({"minus_engine": "minimax"}) == "minimax"
-    assert studio._minus_provider({}) == "ace"
-    assert studio._minus_provider({"minus_engine": "MINIMAX "}) == "minimax"

@@ -258,22 +258,3 @@ async def ace_minus(session, base, caption, duration, timeout_s):
     return wav_items[0]["audio"]
 
 
-async def mm_minus(session, base, synth_path, caption, duration, timeout_s):
-    """Instrumental minus from audio.cpp (MiniMax Music 3), experimental third engine.
-
-    Wire API mirrors acestep.cpp (/synth -> multipart wav). 7B model: on 8 GB
-    VRAM run only in Low VRAM profile, never together with YuE2.
-    """
-    payload = {"caption": caption, "lyrics": "[Instrumental]",
-               "duration": round(float(duration), 1), "seed": -1}
-    print(f"[MiniMax] {synth_path}: dur={duration:.0f}s (7B - slow, no progress until done)")
-    async with session.post(f"{base}{synth_path}", json=payload,
-                            timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"minimax synth failed: {resp.status}")
-        raw = await resp.read()
-    items = parse_multipart(raw, resp.headers.get("Content-Type", ""))
-    wav_items = [i for i in items if i["ext"] == "wav"]
-    if not wav_items:
-        raise RuntimeError("minimax returned no audio")
-    return wav_items[0]["audio"]

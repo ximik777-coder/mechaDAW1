@@ -141,19 +141,6 @@ class AceMmMinusTest(unittest.TestCase):
         self.assertEqual(out, wav)
         self.assertIn(("POST", "http://127.0.0.1:8089/synth"), sess.urls)
 
-    def test_mm_minus_custom_path(self):
-        wav = _wav_bytes()
-        sess = SyncSession(_multipart_wav(wav))
-        out = asyncio.run(engines.mm_minus(sess, "http://127.0.0.1:8090", "/synth", "rock", 30.0, 600.0))
-        self.assertEqual(out, wav)
-        self.assertIn(("POST", "http://127.0.0.1:8090/synth"), sess.urls)
-
-    def test_mm_minus_no_audio_raises(self):
-        raw = b"--sep\r\nContent-Type: application/json\r\n\r\n{}\r\n--sep--\r\n"
-        sess = SyncSession(raw)
-        with self.assertRaises(RuntimeError):
-            asyncio.run(engines.mm_minus(sess, "http://x", "/synth", "r", 10.0, 60.0))
-
 
 class SlimAndTranscribeTest(unittest.TestCase):
     def test_slim_wav_mono_pcm16(self):
