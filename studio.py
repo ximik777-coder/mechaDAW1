@@ -1602,6 +1602,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                 else:
                     window = _binding_window(avail)
                     voc_dur = max(5.0, min(sec_dur - window, avail - window - 2.5))
+                bind_start = src_start
                 if codes:
                     total_dur = window + voc_dur
                     # Timeline advance = full chunk span (window + vocal), not
@@ -1610,19 +1611,32 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     # the real glue point per chunk -> binding failed on the
                     # 5th chunk in run #2 (log 0bea2878).
                     sec_lens.append(src_start + total_dur)
-                    src_end = src_start + window
+                    # The binding offset sent to the engine must be RELATIVE to
+                    # the token stream we actually send. With a self-generated
+                    # minus the codes are re-tokenized from THIS chunk's own
+                    # minus (only ~30 s long), so the only valid source_start is
+                    # 0.0. Sending the global timeline position (36 s, 199 s, ...)
+                    # pointed past the end of the token stream -> yue2-cpp
+                    # silently rejected every binding with an empty error body
+                    # (run #3 log 5fa29edf: chunks 2-16 all `binding failed 3x`;
+                    # run #2 log 0bea2878: first chunk whose offset exceeded its
+                    # own codes length). sec_lens keeps accumulating the GLOBAL
+                    # timeline - the external-minus branch (one continuous token
+                    # stream) legitimately binds at accumulated offsets.
+                    bind_start = 0.0 if inst is not None else src_start
+                    src_end = bind_start + window
                 else:
                     sec_lens.append(src_start + voc_dur)
                     total_dur = voc_dur
                     src_end = src_start + voc_dur
-                print(f"[Super] chunk {i + 1} ({tag}): binding {src_start:.1f}-{src_end:.1f}s (codes={'yes' if codes else 'no'}), chunk span {total_dur:.1f}s -> next binding at {sec_lens[-1]:.1f}s")
+                print(f"[Super] chunk {i + 1} ({tag}): binding {bind_start:.1f}-{src_end:.1f}s of chunk codes (codes={'yes' if codes else 'no'}), global pos {src_start:.1f}s, chunk span {total_dur:.1f}s -> next chunk at {sec_lens[-1]:.1f}s")
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
                 vp = {"style": style_i, "lyrics": sec_lyr + ("\n[Fade Out]\n[End]" if i == len(sections) - 1 else ""), "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
                 if codes:
-                    vp.update({"source_tokens": codes, "source_start": src_start, "source_end": src_end})
+                    vp.update({"source_tokens": codes, "source_start": bind_start, "source_end": src_end})
                 try:
                     voc = await _yue_synth(session, vp)
                 except RuntimeError as e:

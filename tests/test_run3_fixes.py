@@ -61,10 +61,15 @@ def test_binding_drift_math_documented():
 
 
 def test_binding_debug_log_present():
-    """Прогон №3 должен оставить в логе строку привязки по каждому куску."""
+    """Прогон №3 должен оставить в логе строку привязки по каждому куску.
+
+    Этап 28.6: в строке показывается относительный оффсет биндинга (bind_start)
+    и глобальная позиция (src_start) - см. tests/test_binding_offset.py.
+    """
     src = _read_studio_src()
-    assert 'binding {src_start:.1f}-{src_end:.1f}s' in src
-    assert "next binding at" in src
+    assert 'binding {bind_start:.1f}-{src_end:.1f}s' in src
+    assert "global pos {src_start:.1f}s" in src
+    assert "next chunk at" in src
 
 
 # ---------------------------------------------------------------- Fix A ----
