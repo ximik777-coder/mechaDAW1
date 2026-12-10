@@ -107,10 +107,12 @@ class ParseNoiseTest(unittest.TestCase):
             out = parse_multipart(raw, "multipart/mixed; boundary=sep")
         self.assertEqual(out, [])
         line = buf.getvalue().strip()
-        self.assertIn("[Parse] skipped 1 non-audio part(s)", line)
-        self.assertIn("benign", line)
-        self.assertNotIn("ctype=", line)
-        self.assertNotIn("bytes", line)
+        # Golden thread diagnostics: one [Parse warn] line per skipped blob
+        # with float32 stats, so raw PCM and metadata blobs tell themselves
+        # apart in the log without any disassembly.
+        self.assertIn("[Parse warn] skipped non-audio part:", line)
+        self.assertIn("ctype=application/octet-stream", line)
+        self.assertIn("bytes", line)
 
 
 class JobProgressTest(unittest.TestCase):

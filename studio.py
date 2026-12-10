@@ -1316,7 +1316,7 @@ def _abc_unfold(abc, n):
     return "\n".join(header + body * n) + "\n"
 
 async def _run_super_job(local_id, title, style, lyrics, body):
-    steps = int(body.get("steps", 48))
+    steps = 48  # Золотая нить: фиксированный шаг диффузии (эталон студии)
     try:
         seed = int(body.get("seed") or 0)
     except Exception:
@@ -1453,7 +1453,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                         print(f"[Super] cover window {wi + 1}: empty abc fragment, skipped")
                         continue
                     w_tags = " + ".join(sections[j][0] for j in w_idx2)
-                    sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + "\n[Fade Out]\n[End]"
+                    sec_lyr = "\n".join(f"[{sections[j][0]}]\n{sections[j][1]}" for j in w_idx2) + ("\n[Fade Out]\n[End]" if wi == len(windows) - 1 else "")
                     ACTIVE_JOBS[local_id]["stage"] = f"Кусок {wi + 1}/{len(windows)} ({w_tags}): вокал по нотам"
                     t0 = time.perf_counter()
                     vp = {"style": style, "lyrics": sec_lyr, "abc": frag, "cot": "full", "duration": w_dur + 2.5, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
@@ -1552,7 +1552,7 @@ async def _run_super_job(local_id, title, style, lyrics, body):
                     total_dur = voc_dur
                     src_end = src_start + voc_dur
                 ACTIVE_JOBS[local_id]["stage"] = f"Кусок {i + 1}/{len(sections)} ({tag}): вокал"
-                vp = {"style": style_i, "lyrics": sec_lyr + "\n[Fade Out]\n[End]", "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
+                vp = {"style": style_i, "lyrics": sec_lyr + ("\n[Fade Out]\n[End]" if i == len(sections) - 1 else ""), "cot": "full", "duration": total_dur, "steps": steps, "lm_batch_size": 1, "synth_batch_size": 1, "output_format": "wav32"}
                 if seed > 0:
                     vp["seed"] = seed
                     vp["lm_seed"] = seed
@@ -1968,11 +1968,11 @@ async def generate_song(request: Request):
         "lyrics": lyrics,
         "cot": "full",
         "duration": req_dur,
-        "steps": int(_num(body.get("steps", 48), 8, 128, 48)),
-        "lm_batch_size": int(_num(body.get("batch_size", 1), 1, 2, 1)),
+        # Золотая нить: эталон студии жёстко, даже при прямых API-запросах
+        "steps": 48,
+        "lm_batch_size": 1,
         "synth_batch_size": 1,
-        "output_format": body.get("output_format", "wav32")
-                          if body.get("output_format") in ("mp3", "wav16", "wav24", "wav32") else "wav32",
+        "output_format": "wav32",
     }
     seed = int(_num(body.get("seed") or 0, 0, 2**31 - 1, 0))
     if seed > 0:

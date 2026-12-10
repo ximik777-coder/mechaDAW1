@@ -89,11 +89,15 @@ class YueSynthTest(unittest.TestCase):
         self.assertEqual(out, wav)
         self.assertIn(("POST", "http://127.0.0.1:8087/synth"), sess.urls)
 
-    def test_failed_job_raises_plain(self):
+    def test_failed_job_raises_with_engine_detail(self):
         sess = SynthSession(states=("failed",))
         with self.assertRaises(RuntimeError) as cm:
             asyncio.run(engines.yue_synth(sess, "http://x", {}, 60.0))
-        self.assertEqual(str(cm.exception), "engine job failed")
+        msg = str(cm.exception)
+        self.assertTrue(msg.startswith("engine job failed"), msg)
+        # Golden thread diagnostics: payload shape is always logged
+        self.assertIn("[payload: steps=", msg)
+        self.assertIn("source_tokens=False", msg)
 
     def test_failed_job_oom_triggers_restart_callback(self):
         sess = SynthSession(states=("failed",))
