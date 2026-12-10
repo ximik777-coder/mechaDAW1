@@ -913,32 +913,42 @@ async def api_tracks_export():
 @app.delete("/api/tracks/{track_id}")
 async def delete_track(track_id: str):
     tracks = load_tracks()
-    kept = list()
+    kept, found, file_error = list(), False, ""
     for t in tracks:
         if t["id"] == track_id:
+            found = True
             fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
             if os.path.exists(fpath):
                 try:
                     os.remove(fpath)
-                except Exception:
-                    pass
+                    print(f"[Delete] file removed: {t.get('filename')}")
+                except Exception as e:
+                    file_error = f"{type(e).__name__}: {e}"
+                    print(f"[Delete] file NOT removed ({t.get('filename')}): {file_error}")
         else:
             kept.append(t)
+    if not found:
+        print(f"[Delete] track {track_id} not found in library")
     save_tracks(kept)
-    return {"ok": True}
+    return {"ok": True, "found": found, "file_removed": found and not file_error,
+            "file_error": file_error}
 
 @app.delete("/api/tracks")
 async def clear_tracks():
     tracks = load_tracks()
+    removed, locked = 0, 0
     for t in tracks:
         fpath = os.path.join(OUTPUT_DIR, t.get("filename", ""))
         if os.path.exists(fpath):
             try:
                 os.remove(fpath)
-            except Exception:
-                pass
+                removed += 1
+            except Exception as e:
+                locked += 1
+                print(f"[Delete] file NOT removed ({t.get('filename')}): {type(e).__name__}: {e}")
     save_tracks(list())
-    return {"ok": True}
+    print(f"[Delete] library cleared: {len(tracks)} entries, {removed} files removed, {locked} locked")
+    return {"ok": True, "removed": removed, "locked": locked}
 
 @app.post("/api/tokenize")
 async def tokenize_audio(file: UploadFile = File(...)):
